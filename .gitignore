@@ -31,3 +31,6 @@ aidevops/
 .claude/
 .multica/
 .gstack/
+
+# CodeGraph local index
+.codegraph/
