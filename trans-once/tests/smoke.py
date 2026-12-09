@@ -5,6 +5,7 @@ Usage (backend must be running on :9005):
     cd trans-once && python3 tests/smoke.py
     API_BASE=http://localhost:9005 python3 tests/smoke.py
     SMOKE_ONLY=alerts python3 tests/smoke.py   # only the alert-notification section
+    SMOKE_ONLY=artifacts python3 tests/smoke.py  # only the artifact-storage section
 
 The suite is self-provisioning: there is no demo seed data any more, so it
 creates (once, idempotently) a dedicated tenant, its member accounts and the
@@ -406,6 +407,124 @@ def ensure_delivery_fixtures(tenant_id: str, admin_token: str) -> None:
         _, artifacts = call("GET", f"/api/tenants/{tenant_id}/artifacts", token=admin_token)
         if not artifacts:
             call("POST", f"/api/tenants/{tenant_id}/requirements/{first['id']}/code", {}, token=admin_token)
+
+
+def _multipart_upload(path: str, token: str, filename: str, content: bytes, version: str = "v1.0.0"):
+    """multipart POST via urllib（smoke 不引 requests，手工拼 body）。"""
+    boundary = "----smokeboundary7d1a2c9f"
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="version"\r\n\r\n{version}\r\n'
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    body = head + content + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(API + path, data=body, method="POST")
+    req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, json.loads(resp.read() or b"null")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode(errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except json.JSONDecodeError:
+            return exc.code, raw
+
+
+def _last_activity_type(tenant_id: str, token: str) -> str | None:
+    _, events = call("GET", f"/api/tenants/{tenant_id}/activity?limit=1", token=token)
+    return (events[0].get("type") if events else None) if isinstance(events, list) else None
+
+
+def section_artifact_storage(tenant_id: str, admin: dict, product_token: str) -> None:
+    """制品上传 → 下载 → checksum 比对 → 删除一节。
+
+    只有后端 + MinIO 都在跑时才有意义：上传 502 时整节标 SKIP 不算失败
+    （与 roadmap 的「环境探测失败标记 SKIP」一致）。"""
+    print("\n[artifact storage]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    payload = os.urandom(256 * 1024)  # 256 KiB 随机内容，杜绝字典效应
+    status, created = _multipart_upload(
+        f"{base}/artifacts/upload", admin_token, "smoke-artifact.bin", payload, version="vsmoke.1"
+    )
+    if status == 502:
+        print("  · MinIO unreachable — artifact storage section SKIP")
+        return
+    check("upload accepted", status == 200, f"status {status} {str(created)[:200]}")
+    if status != 200:
+        return
+    aid = created.get("id")
+
+    expected = "sha256:" + hashlib.sha256(payload).hexdigest()
+    check("checksum is the server-side sha256 of the bytes", created.get("checksum") == expected,
+          f"got {created.get('checksum')}")
+    check("size recorded", created.get("sizeBytes") == len(payload), f"got {created.get('sizeBytes')}")
+    check("hasFile true for uploaded artifacts", created.get("hasFile") is True)
+    check("upload logged with artifact.uploaded", _last_activity_type(tenant_id, admin_token) == "artifact.uploaded")
+
+    # 无上传权限的成员（产品负责人预设没有 artifact.upload）必须被拒。
+    status, _ = _multipart_upload(f"{base}/artifacts/upload", product_token, "x.bin", b"x")
+    check("member without artifact.upload cannot upload", status == 403, f"status {status}")
+
+    # 下载：不跟 302 → 拿预签名地址；跟 302 → 拿回字节并比对 checksum。
+    req = urllib.request.Request(API + f"{base}/artifacts/{aid}/download", method="GET")
+    req.add_header("Authorization", "Bearer " + admin_token)
+    opener = urllib.request.build_opener(_NoRedirect())
+    location = ""
+    try:
+        # no-redirect opener 下 302 也会以 HTTPError 形式抛出，两种都算成功。
+        try:
+            resp_ctx = opener.open(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            check("download responds 302 to a presigned url", exc.code == 302, f"status {exc.code}")
+            if exc.code != 302:
+                return
+            location = exc.headers.get("Location", "")
+        else:
+            with resp_ctx as resp:
+                check("download responds 302 to a presigned url", resp.status == 302, f"status {resp.status}")
+                if resp.status != 302:
+                    return
+                location = resp.headers.get("Location", "")
+    finally:
+        pass
+    check("presigned url carries a signature", "X-Amz-Signature" in location or "sig=" in location,
+          location[:120])
+    with urllib.request.urlopen(location, timeout=30) as resp:  # 预签名地址无需 token
+        got = resp.read()
+    check("downloaded bytes match the upload (sha256 identical)",
+          "sha256:" + hashlib.sha256(got).hexdigest() == expected)
+    check("download logged with artifact.downloaded",
+          _last_activity_type(tenant_id, admin_token) == "artifact.downloaded")
+
+    # 列表与详情带上对象存储字段。
+    _, listed = call("GET", f"{base}/artifacts", token=admin_token)
+    row = next((a for a in listed if a.get("id") == aid), None)
+    check("artifact list carries hasFile/sizeBytes", row is not None and
+          row.get("hasFile") is True and row.get("sizeBytes") == len(payload))
+
+    # 跨租户 404：另一个租户的成员取不到这个制品。
+    fake = str(uuid.uuid4())
+    status, _ = call("GET", f"/api/tenants/{fake}/artifacts/{aid}/download", token=admin_token, expect=None)
+    check("artifact download is tenant-scoped", status in (403, 404), f"status {status}")
+
+    # 删除后对象消失：下载 404，再取预签名地址也 4xx/403。
+    call("DELETE", f"{base}/artifacts/{aid}", token=admin_token)
+    status, _ = call("GET", f"{base}/artifacts/{aid}/download", token=admin_token, expect=None)
+    check("download 404s after delete", status == 404, f"status {status}")
+    gone = False
+    try:
+        urllib.request.urlopen(location, timeout=30).read()
+    except urllib.error.HTTPError as exc:
+        gone = exc.code in (403, 404)
+    except Exception:
+        gone = True
+    check("object gone from MinIO after delete", gone)
 
 
 def _summary() -> int:
@@ -893,8 +1012,12 @@ def main() -> int:
     check("product cannot manage environments", "environments" not in perms)
 
     # 只跑告警通知一节（改动相关代码后的快速回归），仍然先完成启动和夹具准备。
-    if os.getenv("SMOKE_ONLY") == "alerts":
+    only = os.getenv("SMOKE_ONLY")
+    if only == "alerts":
         section_alert_notifications(tenant_id, admin, product_token, dev_token)
+        return _summary()
+    if only == "artifacts":
+        section_artifact_storage(tenant_id, admin, product_token)
         return _summary()
 
     print("\n[auth & tenancy]")
@@ -998,6 +1121,8 @@ def main() -> int:
             token=product["token"], expect=None,
         )
         check("product cannot deploy to production", status == 403, f"status {status}")
+
+    section_artifact_storage(tenant_id, admin, product_token)
 
     print("\n[monitoring]")
     _, monitors = call("GET", f"/api/tenants/{tenant_id}/monitors", token=admin["token"])
@@ -1189,9 +1314,10 @@ def main() -> int:
         status, _ = call("POST", "/api/auth/login",
                          {"email": DEV_EMAIL, "password": DEV_PASSWORD}, expect=None)
         check("password login rejected while disabled", status == 403, f"status {status}")
+        # bf19b0b 移除了密码登录后门：关闭即全员 403，超管走 AD/OIDC 等方式登录。
         status, _ = call("POST", "/api/auth/login",
                          {"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}, expect=None)
-        check("super admin keeps password login", status == 200, f"status {status}")
+        check("super admin has no password backdoor when disabled", status == 403, f"status {status}")
 
         # The MS client secret is write-only: only run the mutation checks when
         # no real secret is stored, so the restore below is exact.

@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import agents
 import db
+import storage
 from config import CORS_ORIGINS, SEED_ADMIN
 from routers import agent_runtime, agentchat, auth, coderepos, devops, pipeline, projects, tenants
 
@@ -28,6 +29,10 @@ async def lifespan(app: FastAPI):
         db.recover_stale_runs()
     except Exception as e:
         log.warning("stale run recovery skipped: %s", e)
+    # MinIO 桶幂等初始化：已存在则跳过；实例不可达时只告警，API 照常启动
+    # （上传/下载路由在用到时报 502，与「基础设施缺席不拖垮后端」的原则一致）。
+    if not storage.ensure_bucket():
+        log.warning("MinIO unreachable — artifact upload/download disabled until it returns")
     if SEED_ADMIN:
         try:
             import seed

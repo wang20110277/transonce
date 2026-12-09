@@ -32,6 +32,17 @@ AGENT_AGENTIC_TIMEOUT_MS = int(os.getenv("AGENT_AGENTIC_TIMEOUT_MS", "600000"))
 AGENT_AGENTIC_DISALLOWED_TOOLS = os.getenv("AGENT_AGENTIC_DISALLOWED_TOOLS", "")
 # Outbound GitLab API timeout for connection tests and syncs.
 GITLAB_TIMEOUT_SECONDS = int(os.getenv("GITLAB_TIMEOUT_SECONDS", "15"))
+# --- MinIO object storage (uploaded artifacts) ---------------------------
+# Endpoint accepts a full URL or host:port; the scheme decides TLS.
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin123")
+MINIO_BUCKET = os.getenv("MINIO_BUCKET", "transonce")
+# 单个制品文件的上传上限（字节），默认 2 GiB。
+MINIO_MAX_ARTIFACT_BYTES = int(os.getenv("MINIO_MAX_ARTIFACT_BYTES", "2147483648"))
+# 下载预签名 URL 的有效期（秒）。
+MINIO_PRESIGN_SECONDS = int(os.getenv("MINIO_PRESIGN_SECONDS", "300"))
+
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@transonce.local")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 ADMIN_NAME = os.getenv("ADMIN_NAME", "超级管理员")
@@ -78,6 +89,7 @@ PERMISSIONS = [
     {"id": "repo.manage", "label": "代码库连接管理（GitLab）", "group": "敏感操作"},
     {"id": "repo.approve", "label": "审批代码库权限", "group": "敏感操作"},
     {"id": "alert.channel.manage", "label": "告警通道配置", "group": "敏感操作"},
+    {"id": "artifact.upload", "label": "上传制品文件", "group": "敏感操作"},
 ]
 
 MENU_PERMISSIONS = [p["id"] for p in PERMISSIONS if p["group"] == "菜单"]
@@ -113,6 +125,7 @@ ROLE_PRESETS = [
         "permissions": [
             "dashboard", "projects", "meetings", "requirements", "design",
             "development", "testing", "repos", "artifacts", "pipelines", "agents",
+            "artifact.upload",
         ],
     },
     {
@@ -129,7 +142,7 @@ ROLE_PRESETS = [
             "dashboard", "repos", "artifacts", "pipelines", "deployment", "environments",
             "monitoring", "alerts", "agents", "env.manage", "secret.read",
             "deploy.production", "monitor.manage", "repo.manage", "repo.approve",
-            "alert.channel.manage",
+            "alert.channel.manage", "artifact.upload",
         ],
     },
     {

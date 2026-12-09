@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { DragEvent, useMemo, useRef, useState } from "react";
 import {
   Package, Rocket, Trash2, FileCode2, ChevronDown, ChevronRight, Copy,
-  ShieldAlert, Loader2, RefreshCw, GitBranch, Boxes,
+  ShieldAlert, Loader2, RefreshCw, GitBranch, Boxes, Upload, Download, CloudUpload,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,14 @@ import type { Artifact } from "../types";
 
 type FileEntry = { path: string; content: string };
 
+function formatSize(bytes?: number | null): string {
+  if (!bytes && bytes !== 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
 export function Artifacts() {
   const tenant = useSession((s) => s.currentTenant)!;
   const artifacts = useWorkspace((s) => s.artifacts);
@@ -26,6 +34,9 @@ export function Artifacts() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [progress, setProgress] = useState<{ name: string; pct: number } | null>(null);
+  const fileInput = useRef<HTMLInputElement | null>(null);
   const tid = tenant.tenant.id;
 
   const files = useMemo<FileEntry[]>(() => {
@@ -49,6 +60,28 @@ export function Artifacts() {
     }
   };
 
+  const doUpload = async (file: File) => {
+    if (!file.name.trim()) return;
+    setError(null);
+    setProgress({ name: file.name, pct: 0 });
+    try {
+      await api.artifacts.upload(tid, file, undefined, (f) => setProgress({ name: file.name, pct: Math.round(f * 100) }));
+      await refreshWorkspace();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setProgress(null);
+      if (fileInput.current) fileInput.current.value = "";
+    }
+  };
+
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) void doUpload(file);
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
@@ -59,8 +92,53 @@ export function Artifacts() {
 
       {error && <div className="text-sm text-destructive bg-destructive/10 rounded-lg px-4 py-2">{error}</div>}
 
+      {can("artifact.upload") && (
+        <Card
+          className={"p-4 border-dashed transition-colors " + (dragOver ? "border-primary bg-primary/5" : "border-border")}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={onDrop}
+        >
+          <div className="flex items-center gap-4">
+            <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <CloudUpload className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium">上传制品文件</p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                拖拽文件到这里，或点选文件；上传后落入对象存储，可下载与追溯（SHA-256 服务端实算）。单文件上限 2 GiB。
+              </p>
+              {progress && (
+                <div className="mt-2">
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span className="truncate mr-2">{progress.name}</span>
+                    <span>{progress.pct}%</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-muted overflow-hidden mt-1">
+                    <div className="h-full bg-primary transition-all" style={{ width: `${progress.pct}%` }} />
+                  </div>
+                </div>
+              )}
+            </div>
+            <input
+              ref={fileInput}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void doUpload(file);
+              }}
+            />
+            <Button size="sm" disabled={!!progress} onClick={() => fileInput.current?.click()}>
+              {progress ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <Upload className="w-4 h-4 mr-2" />}
+              {progress ? "上传中" : "选择文件"}
+            </Button>
+          </div>
+        </Card>
+      )}
+
       {!artifacts.length ? (
-        <EmptyState icon={Package} title="还没有制品" description="在需求详情点击「生成代码」，或执行流水线后会自动产生制品。" />
+        <EmptyState icon={Package} title="还没有制品" description="在需求详情点击「生成代码」、执行流水线，或直接上传文件。" />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           {artifacts.map((a) => {
@@ -76,7 +154,8 @@ export function Artifacts() {
                       <div className="flex flex-wrap items-center gap-2 mt-2 text-[11px] text-muted-foreground">
                         <span className="flex items-center gap-1"><GitBranch className="w-3 h-3" />{a.type}</span>
                         <span>·</span>
-                        <span>{formatDate(a.createdAt)}</span>
+                        <span>{formatDate(a.uploadedAt ?? a.createdAt)}</span>
+                        {a.hasFile && <span>· {formatSize(a.sizeBytes)}</span>}
                         {a.checksum && <span className="font-mono">· {a.checksum.slice(0, 12)}</span>}
                       </div>
                     </div>
@@ -84,9 +163,15 @@ export function Artifacts() {
                   <StatusPill status={a.status} />
                 </div>
                 <div className="flex items-center gap-2 mt-3 pt-3 border-t">
-                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { setSelected(a); setOpenFile(null); }}>
-                    <FileCode2 className="w-3.5 h-3.5 mr-1" /> 查看内容
-                  </Button>
+                  {a.hasFile ? (
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => api.artifacts.download(tid, a.id)}>
+                      <Download className="w-3.5 h-3.5 mr-1" /> 下载
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { setSelected(a); setOpenFile(null); }}>
+                      <FileCode2 className="w-3.5 h-3.5 mr-1" /> 查看内容
+                    </Button>
+                  )}
                   <Button size="sm" className="h-7 text-xs" onClick={() => setReleaseTarget(a)}>
                     <Rocket className="w-3.5 h-3.5 mr-1" /> 发布
                   </Button>
@@ -105,7 +190,18 @@ export function Artifacts() {
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg border p-2"><p className="text-muted-foreground">类型</p><p className="font-medium">{selected.type}</p></div>
               <div className="rounded-lg border p-2"><p className="text-muted-foreground">校验和</p><p className="font-mono truncate">{selected.checksum ?? "—"}</p></div>
+              {selected.hasFile && (
+                <>
+                  <div className="rounded-lg border p-2"><p className="text-muted-foreground">文件体积</p><p className="font-medium">{formatSize(selected.sizeBytes)}</p></div>
+                  <div className="rounded-lg border p-2"><p className="text-muted-foreground">文件类型</p><p className="font-medium truncate">{selected.fileType ?? "—"}</p></div>
+                </>
+              )}
             </div>
+            {selected.hasFile && (
+              <Button size="sm" onClick={() => api.artifacts.download(tid, selected.id)}>
+                <Download className="w-4 h-4 mr-2" /> 下载文件
+              </Button>
+            )}
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium flex items-center gap-2"><Boxes className="w-4 h-4" /> 文件（{files.length}）</p>
               <Button variant="ghost" size="sm" onClick={() => { navigator.clipboard?.writeText(files.map((f) => `# ${f.path}\n${f.content}`).join("\n\n")); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>

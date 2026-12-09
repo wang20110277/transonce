@@ -353,6 +353,13 @@ def artifact(r: dict) -> dict:
         "checksum": r.get("checksum"),
         "status": r.get("status"),
         "repoUrl": r.get("repo_url"),
+        # 对象存储字段：无 storage_key 的行是生成型制品（content 内联），前端按此区分
+        # 「下载」按钮与「查看内容」按钮。
+        "hasFile": bool(r.get("storage_key")),
+        "sizeBytes": r.get("size_bytes"),
+        "fileType": r.get("content_type"),
+        "uploadedBy": _s(r.get("uploaded_by")),
+        "uploadedAt": _iso(r.get("uploaded_at")),
         "createdAt": _iso(r.get("created_at")),
     }
 

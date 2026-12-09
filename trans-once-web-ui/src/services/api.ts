@@ -62,6 +62,88 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return (await res.json()) as T;
 }
 
+/** multipart 上传：走 XMLHttpRequest 以获得进度事件（fetch 拿不到上传进度）。 */
+function upload<T>(
+  path: string,
+  file: globalThis.File,
+  fields: Record<string, string> = {},
+  onProgress?: (fraction: number) => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const form = new FormData();
+    Object.entries(fields).forEach(([k, v]) => form.append(k, v));
+    form.append("file", file, file.name);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${BASE}${path}`);
+    const token = getToken();
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401) unauthorizedHandler?.();
+      let payload: unknown = null;
+      try {
+        payload = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        payload = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(payload as T);
+      } else {
+        const detail =
+          payload && typeof payload === "object" && "detail" in payload && typeof (payload as { detail: unknown }).detail === "string"
+            ? (payload as { detail: string }).detail
+            : `上传失败（${xhr.status}）`;
+        reject(new ApiError(xhr.status, detail));
+      }
+    };
+    xhr.onerror = () => reject(new ApiError(0, "网络错误，上传中断"));
+    xhr.onabort = () => reject(new ApiError(0, "上传已取消"));
+    xhr.send(form);
+  });
+}
+
+/** 触发浏览器下载：预签名 302 由浏览器自行跟随。 */
+function download(path: string): void {
+  const token = getToken();
+  const url = `${BASE}${path}`;
+  if (!token) {
+    window.open(url, "_blank", "noopener");
+    return;
+  }
+  // 带 Authorization 的下载不能直接 window.open——先 fetch 成 blob 再存。
+  fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    .then(async (res) => {
+      if (!res.ok) {
+        let msg = `${res.status}`;
+        try {
+          const parsed = await res.json();
+          if (typeof parsed?.detail === "string") msg = parsed.detail;
+        } catch {
+          /* ignore */
+        }
+        throw new ApiError(res.status, msg);
+      }
+      // 302 后 fetch 已自动跟随到预签名地址，拿到的就是对象本体。
+      const blob = await res.blob();
+      const cd = res.headers.get("content-disposition") ?? "";
+      const match = /filename\*?=(?:UTF-8'')?([^;]+)/i.exec(cd);
+      const name = match ? decodeURIComponent(match[1].replace(/["']/g, "")) : "artifact";
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    })
+    .catch((e) => {
+      unauthorizedHandler?.();
+      console.error("download failed", e);
+    });
+}
+
 const get = <T>(p: string) => request<T>("GET", p);
 const post = <T>(p: string, b?: unknown) => request<T>("POST", p, b ?? {});
 const put = <T>(p: string, b: unknown) => request<T>("PUT", p, b);
@@ -216,6 +298,14 @@ export const api = {
     remove: (tid: string, aid: string) => del<{ ok: true }>(`${T(tid)}/artifacts/${aid}`),
     release: (tid: string, aid: string, environmentId: string, notes?: string) =>
       post<Deployment>(`${T(tid)}/artifacts/${aid}/release`, { environmentId, notes }),
+    // multipart 上传（对象存储）；onProgress 0..1 驱动进度条。
+    upload: (tid: string, file: globalThis.File, fields?: { version?: string; requirementId?: string },
+             onProgress?: (fraction: number) => void) =>
+      upload<Artifact>(`${T(tid)}/artifacts/upload`, file, {
+        version: fields?.version ?? "", requirementId: fields?.requirementId ?? "",
+      }, onProgress),
+    // 触发浏览器下载（服务端 302 到预签名 URL）。
+    download: (tid: string, aid: string) => download(`${T(tid)}/artifacts/${aid}/download`),
   },
 
   pipelines: {

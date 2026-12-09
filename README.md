@@ -61,14 +61,16 @@ trans-once/
   net_guard.py            # 监控 URL 出站校验（防内网探测）
   notifiers.py            # 告警消息：钉钉 / 企微 / 飞书的消息体、加签、发送（不碰数据库）
   alert_notify.py         # 告警推送：筛选通道、并行发送、写推送记录
+  storage.py              # MinIO 对象存储封装（制品上传 / 下载 / 预签名 / 删除）
   routers/                # auth / tenants / projects / pipeline / devops / coderepos / agentchat / agent_runtime
   gitlab_client.py        # GitLab REST 客户端（stdlib urllib）
-  migrations/versions/    # 0001 初始链路 … 0010 告警通知（多租户 + RBAC + Agent + 平台表 + 告警通道）
+  migrations/versions/    # 0001 初始链路 … 0011 制品对象存储（多租户 + RBAC + Agent + 平台表 + 告警通道 + 制品仓）
   seed.py                 # 幂等初始化超级管理员（不再造演示数据）
   asr_service/            # 可选 ASR 微服务（FunASR，独立依赖，监听 8001）
   tests/smoke.py          # 端到端冒烟测试（stdlib）
   tests/microsoft_flow.py # 微软登录回调离线测试
   tests/notifiers_flow.py # 告警消息（签名 / 消息体 / 掩码 / 发送）离线测试
+  tests/storage_flow.py   # 制品存储（上传校验 / checksum / 下载回退）离线测试
 trans-once-desktop/
   electron/main.js        # Electron 主进程：app:// 协议加载 dist/ 并代理 /api、/asr
   README.md               # 桌面客户端使用说明
@@ -106,6 +108,8 @@ cd ..
 后端端口固定在 `9005`，前端代理也指向该端口。`start.sh` 使用 conda 环境 `transonce`（Python 3.12）中的解释器；也可直接 `cd trans-once && python3 -m uvicorn main:app --port 9005`。
 
 启动时会自动执行 `seed.py`：只创建超级管理员（以 `ADMIN_EMAIL` 幂等，重复启动不会重复插入），不生成任何演示数据；租户、成员、项目等全部由用户自行创建。旧版本种子写入的演示租户与演示账号由迁移 `0007` 清除。
+
+制品上传依赖本地 MinIO（`docker compose up -d` 即起，桶 `transonce` 在后端启动时幂等创建）。连接配置在 `trans-once/.env`：`MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET`；MinIO 未启动时后端照常运行，仅上传/下载接口报 502。
 
 ### 3. 前端
 
@@ -186,13 +190,16 @@ python3 trans-once/tests/microsoft_flow.py
 # 告警消息离线测试（不联网、不连数据库）
 python3 trans-once/tests/notifiers_flow.py
 
+# 制品存储离线测试（不联网、不连数据库、不连 MinIO）
+python3 trans-once/tests/storage_flow.py
+
 # 前端类型检查与生产构建
 cd trans-once-web-ui
 npm run lint
 npm run build
 ```
 
-`trans-once/tests/smoke.py` 覆盖健康检查、登录、租户成员关系、未知租户拒绝、工作台统计、原型 JSON 有效性、角色权限边界、环境密钥掩码/查看、生产部署闸门、监控检查、告警通道与群推送（钉钉 / 企微 / 飞书，内置假机器人）、手工录入问题与重发、监控告警联动、环境操作系统、Agent 对话、会议提取预览与权限目录、个人设置自助、登录方式配置开关、微软登录 URL 构建与通用 OIDC 全链路（内置迷你 IdP：发现→授权→回调→自动注册），共 150 余项检查（以脚本输出的汇总行为准）。冒烟脚本会一次性创建并重复使用自己需要的夹具（冒烟租户、账号、环境、告警通道等）；除此之外不破坏已有数据，但会查看一次环境密钥（写一条审计日志）、执行监控检查（留下已解决的告警）、新建并删除一个临时对话、处理一条代码库权限申请、改写后再还原冒烟账号的资料。只跑告警一节用 `SMOKE_ONLY=alerts python3 trans-once/tests/smoke.py`。`trans-once/tests/microsoft_flow.py` 离线（不联网）验证微软登录回调：state 校验、id_token 校验、按邮箱自动注册/复用账号与无密码账号补设密码。
+`trans-once/tests/smoke.py` 覆盖健康检查、登录、租户成员关系、未知租户拒绝、工作台统计、原型 JSON 有效性、角色权限边界、环境密钥掩码/查看、生产部署闸门、监控检查、告警通道与群推送（钉钉 / 企微 / 飞书，内置假机器人）、手工录入问题与重发、监控告警联动、环境操作系统、Agent 对话、会议提取预览与权限目录、个人设置自助、登录方式配置开关、微软登录 URL 构建与通用 OIDC 全链路（内置迷你 IdP：发现→授权→回调→自动注册），以及制品对象存储（上传 → checksum 实算比对 → 预签名下载 → 跨租户隔离 → 删除后对象消失；后端或 MinIO 不可达时该节 SKIP），共 150 余项检查（以脚本输出的汇总行为准）。冒烟脚本会一次性创建并重复使用自己需要的夹具（冒烟租户、账号、环境、告警通道等）；除此之外不破坏已有数据，但会查看一次环境密钥（写一条审计日志）、执行监控检查（留下已解决的告警）、新建并删除一个临时对话、处理一条代码库权限申请、改写后再还原冒烟账号的资料、上传并删除一个一次性制品文件。只跑告警一节用 `SMOKE_ONLY=alerts python3 trans-once/tests/smoke.py`，只跑制品一节用 `SMOKE_ONLY=artifacts python3 trans-once/tests/smoke.py`。`trans-once/tests/microsoft_flow.py` 离线（不联网）验证微软登录回调：state 校验、id_token 校验、按邮箱自动注册/复用账号与无密码账号补设密码。`trans-once/tests/storage_flow.py` 离线验证制品上传链路：单段文件名校验（路径穿越 / 控制字符 / `.` / `..`）、服务端实算 checksum、体积上限、租户键前缀、预签名 302 与流式代理回退、删除的对象清理与幂等。
 
 ## 主要 API
 
@@ -207,7 +214,7 @@ npm run build
 | 项目/系统 | `/projects`、`/projects/{id}/systems`、`/systems/{id}/codebases` |
 | 会议/需求 | `/meetings`、`/meetings/{id}/extract`、`/requirements`、`/requirements/{id}/design|breakdown|code|test|autopilot` |
 | 任务/测试 | `/tasks`、`/tasks/{id}/status`、`/tasks/{id}/run`、`/test-runs`、`/agent-runs` |
-| 制品/流水线 | `/artifacts`、`/artifacts/{id}/release`、`/pipelines`、`/pipelines/{id}/run`、`/pipeline-runs` |
+| 制品/流水线 | `/artifacts`、`POST /artifacts/upload`（multipart 落 MinIO，`artifact.upload` 权限）、`GET /artifacts/{id}/download`（302 预签名，5 分钟有效）、`GET /artifacts/{id}/file`（体积/类型）、`/artifacts/{id}/release`、`/pipelines`、`/pipelines/{id}/run`、`/pipeline-runs` |
 | 代码管理 | `/gitlab/connections`、`/gitlab/connections/{id}/sync`、`/repos`、`/repos/{id}/access-requests`、`/repo-access-requests`（列表/审批/拒绝）、`DELETE /repos/{id}/access/{uid}` |
 | 环境/部署 | `/environments`、`/environments/{id}/reveal`、`/deployments` |
 | 监控/告警 | `/monitors`、`/monitors/{id}/check`、`/monitors/check-all`、`/alerts`、`POST /alerts`（录入问题）、`PATCH /alerts/{id}`、`POST /alerts/{id}/resend`（重发） |
@@ -218,6 +225,6 @@ npm run build
 
 ## 当前阶段
 
-已完成：多租户与 RBAC、个人 Agent、会议提取、需求设计与拆解、任务执行、代码/测试/制品、流水线、部署闸门、环境密钥、监控告警、告警通知（钉钉 / 企微 / 飞书群机器人）、审计时间线、GitLab 代码管理与权限申请审批、微软 / 通用 OIDC 登录与登录方式开关、个人设置、transcode（ACP）默认 Agent 运行时、前端全量接入真实 API。
+已完成：多租户与 RBAC、个人 Agent、会议提取、需求设计与拆解、任务执行、代码/测试/制品、流水线、部署闸门、环境密钥、监控告警、告警通知（钉钉 / 企微 / 飞书群机器人）、审计时间线、GitLab 代码管理与权限申请审批、微软 / 通用 OIDC 登录与登录方式开关、个人设置、transcode（ACP）默认 Agent 运行时、MinIO 制品仓（上传 / 预签名下载 / 追溯 / 对象清理）、前端全量接入真实 API。
 
-后续可扩展：GitLab 权限代发（审批通过后以令牌调用 Members API 直接开通）、真实 Git/CI 执行器、WebSocket 流式 Agent 输出、对象存储制品包、KMS/Vault、租户级配额与账单、生产发布审批流（当前为权限闸门 + 人工操作）。
+后续可扩展：GitLab 权限代发（审批通过后以令牌调用 Members API 直接开通）、真实 Git/CI 执行器、WebSocket 流式 Agent 输出、研发工作台（文件树 / Git / 终端）、Jenkins CI/CD 接入（见 docs/roadmap.md）、KMS/Vault、租户级配额与账单、生产发布审批流（当前为权限闸门 + 人工操作）。

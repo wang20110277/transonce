@@ -1,8 +1,12 @@
 """Environments (human-managed IP/secrets), artifacts, CI/CD, deployments,
 monitoring and alerting."""
+import hashlib
+import os
+import tempfile
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import RedirectResponse, StreamingResponse
 from psycopg2.extras import Json
 
 import alert_notify
@@ -11,8 +15,10 @@ import net_guard
 import notifiers
 import orchestration
 import serializers
+import storage
 import urllib.parse
 import uuid
+from config import MINIO_MAX_ARTIFACT_BYTES
 from deps import get_current_user, load_tenant_context, log_activity
 from security import decrypt_secret, encrypt_secret
 
@@ -134,9 +140,157 @@ def get_artifact(tenant_id: str, artifact_id: str, user: dict = Depends(get_curr
 @router.delete("/artifacts/{artifact_id}")
 def delete_artifact(tenant_id: str, artifact_id: str, user: dict = Depends(get_current_user)):
     ctx = load_tenant_context(user, tenant_id, "artifacts")
+    artifact = _artifact_or_404(tenant_id, artifact_id)
+    # 对象删除失败只记日志不阻断行删除（storage.remove 内部已吞掉异常）。
+    if artifact.get("storage_key"):
+        storage.remove(artifact["storage_key"])
     db.execute("DELETE FROM artifacts WHERE id=%s AND tenant_id=%s", (artifact_id, tenant_id))
-    log_activity(ctx, "artifact.deleted", {"artifactId": artifact_id})
+    log_activity(ctx, "artifact.deleted", {"artifactId": artifact_id, "name": artifact["name"]})
     return {"ok": True}
+
+
+def _artifact_or_404(tenant_id: str, artifact_id: str) -> dict:
+    row = db.fetch_one("SELECT * FROM artifacts WHERE id=%s AND tenant_id=%s", (artifact_id, tenant_id))
+    if not row:
+        raise HTTPException(404, "制品不存在")
+    return row
+
+
+def _clean_filename(raw: str) -> str:
+    """单段文件名校验：拒绝空名、路径分隔符、`.`/`..` 与控制字符。
+
+    语义沿用 sidebar 的 assertSingleSegmentName：上传的文件名永远只是一个段，
+    绝不带目录结构——目录由对象键规范 `tenants/{tid}/artifacts/{aid}/` 决定。
+    """
+    name = (raw or "").strip()
+    if not name or name in (".", ".."):
+        raise HTTPException(400, "文件名不能为空")
+    if "/" in name or "\\" in name or "\x00" in name:
+        raise HTTPException(400, "文件名不能包含路径分隔符")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise HTTPException(400, "文件名不能包含控制字符")
+    if len(name) > 200:
+        raise HTTPException(400, "文件名过长（≤200 字符）")
+    return name
+
+
+@router.post("/artifacts/upload")
+async def upload_artifact(
+    tenant_id: str,
+    file: UploadFile = File(...),
+    version: str = Form(default=""),
+    requirementId: str | None = Form(default=None),
+    user: dict = Depends(get_current_user),
+):
+    """multipart 流式接收：先落 tempfile（绝不全量读内存），SHA-256 边读边算，
+    再 put_stream 进 MinIO。checksum 以服务端实算为准，不信客户端声明。"""
+    ctx = load_tenant_context(user, tenant_id, "artifact.upload")
+    name = _clean_filename(os.path.basename(file.filename or ""))
+    version = (version or "").strip() or "v0.1.0"
+    content_type = (file.content_type or "application/octet-stream").strip() or "application/octet-stream"
+
+    fd, spool_path = tempfile.mkstemp(prefix="artifact-", suffix=".part")
+    sha = hashlib.sha256()
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as spool:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MINIO_MAX_ARTIFACT_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"文件超出上限 {MINIO_MAX_ARTIFACT_BYTES // (1024 * 1024)} MiB",
+                    )
+                sha.update(chunk)
+                spool.write(chunk)
+        if size == 0:
+            raise HTTPException(400, "上传的文件为空")
+        artifact_id = uuid.uuid4()
+        key = storage.artifact_key(tenant_id, str(artifact_id), name)
+        with open(spool_path, "rb") as fh:
+            storage.put_stream(key, fh, size, content_type)
+    except HTTPException:
+        raise
+    except storage.StorageError as e:
+        raise HTTPException(502, f"对象存储不可用：{e}") from e
+    finally:
+        try:
+            os.unlink(spool_path)
+        except OSError:
+            pass
+        await file.close()
+
+    # 行先落库再暴露：对象已写入，行插入失败时对象成为孤儿——按键前缀可被
+    # 管理端清理，但不阻塞主流程报错。
+    try:
+        row = db.execute_returning(
+            """INSERT INTO artifacts
+               (id, tenant_id, requirement_id, name, type, version, content, checksum,
+                status, repo_url, storage_key, size_bytes, content_type, uploaded_by, uploaded_at)
+               VALUES (%s, %s, %s, %s, 'file', %s, NULL, %s, 'ready', NULL, %s, %s, %s, %s, now())
+               RETURNING *""",
+            (
+                str(artifact_id), tenant_id, requirementId, name, version,
+                f"sha256:{sha.hexdigest()}", key, size, content_type, user["id"],
+            ),
+        )
+    except Exception as e:
+        storage.remove(key)  # 行没建成，回滚对象，不留孤儿
+        raise HTTPException(500, f"制品记录写入失败: {e}") from e
+    log_activity(ctx, "artifact.uploaded", {
+        "artifactId": str(artifact_id), "name": name, "size": size,
+        "checksum": f"sha256:{sha.hexdigest()[:16]}…", "version": version,
+    })
+    return serializers.artifact(row)
+
+
+@router.get("/artifacts/{artifact_id}/download")
+def download_artifact(tenant_id: str, artifact_id: str, user: dict = Depends(get_current_user)):
+    """下载：优先 302 到 5 分钟有效的预签名 URL；预签名不可用时服务端流式代理。"""
+    ctx = load_tenant_context(user, tenant_id, "artifacts")
+    artifact = _artifact_or_404(tenant_id, artifact_id)
+    if not artifact.get("storage_key"):
+        raise HTTPException(404, "该制品没有上传文件（生成型制品请用「查看内容」）")
+    log_activity(ctx, "artifact.downloaded", {
+        "artifactId": str(artifact["id"]), "size": artifact.get("size_bytes"),
+        "checksum": (artifact.get("checksum") or "")[:16] + "…",
+    })
+    name = artifact["name"]
+    quoted = urllib.parse.quote(name)
+    disposition = f"attachment; filename*=UTF-8''{quoted}"
+    try:
+        url = storage.presigned_get(artifact["storage_key"])
+        return RedirectResponse(url, status_code=302)
+    except storage.StorageError:
+        # 预签名失败（如签名算法不可用）时退回服务端代理，保证下载总能走通。
+        def stream():
+            try:
+                yield from storage.get_stream(artifact["storage_key"])
+            except storage.StorageError as e:
+                raise HTTPException(502, f"对象存储读取失败: {e}") from e
+
+        return StreamingResponse(
+            stream(),
+            media_type=artifact.get("content_type") or "application/octet-stream",
+            headers={"Content-Disposition": disposition},
+        )
+
+
+@router.get("/artifacts/{artifact_id}/file")
+def artifact_file_info(tenant_id: str, artifact_id: str, user: dict = Depends(get_current_user)):
+    """给前端判断用：这个制品有没有文件、多大、什么类型。"""
+    load_tenant_context(user, tenant_id, "artifacts")
+    artifact = _artifact_or_404(tenant_id, artifact_id)
+    stat = storage.stat(artifact["storage_key"]) if artifact.get("storage_key") else None
+    return {
+        "hasFile": bool(artifact.get("storage_key")),
+        "sizeBytes": artifact.get("size_bytes"),
+        "contentType": artifact.get("content_type"),
+        "objectExists": bool(stat),
+    }
 
 
 @router.post("/artifacts/{artifact_id}/release")

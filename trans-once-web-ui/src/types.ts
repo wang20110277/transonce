@@ -337,6 +337,12 @@ export type Artifact = {
   checksum?: string | null;
   status: string;
   repoUrl?: string | null;
+  /** 上传型制品才有（对象存储里落了文件）；生成型制品只有内联 content。 */
+  hasFile?: boolean;
+  sizeBytes?: number | null;
+  fileType?: string | null;
+  uploadedBy?: string | null;
+  uploadedAt?: string | null;
   createdAt: string;
 };
 
