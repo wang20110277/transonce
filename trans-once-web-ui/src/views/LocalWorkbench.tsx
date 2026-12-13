@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { ChatPanel } from "../components/chat/ChatPanel";
 import { FileTree } from "../components/workbench/FileTree";
 import { Editor } from "../components/workbench/Editor";
+import { Preview } from "../components/workbench/Preview";
 import { NAV, type ViewId } from "../lib/nav";
 import { can, useSession } from "../lib/session";
 import { useChatSession } from "../lib/useChatSession";
@@ -26,6 +27,7 @@ export function LocalWorkbench({
   const { conversations, activeId, agent, newConversation, openConversation } = session;
   const [tab, setTab] = useState<"editor" | "preview">("editor");
   const [activePath, setActivePath] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   if (!tenant || !user) return null;
@@ -147,15 +149,22 @@ export function LocalWorkbench({
             <FileTree
               tid={tid ?? ""}
               activePath={activePath}
-              onOpenFile={(p) => { setActivePath(p); setTab("editor"); }}
+              onOpenFile={(p) => {
+                setActivePath(p);
+                if (p.toLowerCase().endsWith(".html")) {
+                  setPreviewPath(p);
+                  setTab("preview");
+                } else {
+                  setTab("editor");
+                }
+              }}
               refreshKey={refreshKey}
             />
           </div>
-          {/* 预览页签内容 Task 13 接入 */}
           {tab === "editor" ? (
             <Editor tid={tid ?? ""} path={activePath} onClose={() => setActivePath(null)} />
           ) : (
-            <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground">预览接入中…</div>
+            <Preview tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} />
           )}
         </div>
       </section>
