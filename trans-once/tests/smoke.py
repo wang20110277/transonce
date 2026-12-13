@@ -6,6 +6,8 @@ Usage (backend must be running on :9005):
     API_BASE=http://localhost:9005 python3 tests/smoke.py
     SMOKE_ONLY=alerts python3 tests/smoke.py   # only the alert-notification section
     SMOKE_ONLY=artifacts python3 tests/smoke.py  # only the artifact-storage section
+    SMOKE_ONLY=workspace python3 tests/smoke.py  # only the local-workbench section
+    SMOKE_PROTOTYPE=1 SMOKE_ONLY=workspace ...   # + 原型生成（真实 Agent，可能数分钟）
 
 The suite is self-provisioning: there is no demo seed data any more, so it
 creates (once, idempotently) a dedicated tenant, its member accounts and the
@@ -403,10 +405,10 @@ def ensure_delivery_fixtures(tenant_id: str, admin_token: str) -> None:
     if requirements:
         first = requirements[0]
         if not (first.get("prototype") and first.get("architecture")):
-            call("POST", f"/api/tenants/{tenant_id}/requirements/{first['id']}/design", {}, token=admin_token)
+            call("POST", f"/api/tenants/{tenant_id}/requirements/{first['id']}/design", {}, token=admin_token, timeout=300)
         _, artifacts = call("GET", f"/api/tenants/{tenant_id}/artifacts", token=admin_token)
         if not artifacts:
-            call("POST", f"/api/tenants/{tenant_id}/requirements/{first['id']}/code", {}, token=admin_token)
+            call("POST", f"/api/tenants/{tenant_id}/requirements/{first['id']}/code", {}, token=admin_token, timeout=300)
 
 
 def _multipart_upload(path: str, token: str, filename: str, content: bytes, version: str = "v1.0.0"):
@@ -437,6 +439,90 @@ def _multipart_upload(path: str, token: str, filename: str, content: bytes, vers
 def _last_activity_type(tenant_id: str, token: str) -> str | None:
     _, events = call("GET", f"/api/tenants/{tenant_id}/activity?limit=1", token=token)
     return (events[0].get("type") if events else None) if isinstance(events, list) else None
+
+
+def section_workspace(tenant_id: str, admin: dict, product_token: str) -> None:
+    """本地工作台一节：树 → 读写 → 条目操作 → git 状态 → 发布 → 制品落库。
+
+    全部走管理员（超级管理员绕过权限点；既有租户的预设角色行不会自动获得
+    新增的 workspace 权限，属于管理员显式勾选的运维动作）。后端未起时整节
+    不会执行（main 里 health 先行）。"""
+    print("\n[workspace]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    # 幂等：清掉历史中断可能遗留的夹具（不存在/已删均忽略）。
+    for leftover in ("smoke-hello.txt", "smoke-dir", "smoke-publish"):
+        call("DELETE", f"{base}/workspace/entries?path={leftover}", token=admin_token, expect=None)
+
+    _, tree = call("GET", f"{base}/workspace/tree?path=", token=admin_token)
+    check("workspace root auto-initialized", isinstance(tree.get("entries"), list))
+
+    call("PUT", f"{base}/workspace/file",
+         {"path": "smoke-hello.txt", "content": "你好，工作台"}, token=admin_token)
+    _, f = call("GET", f"{base}/workspace/file?path=smoke-hello.txt", token=admin_token)
+    check("file write/read round-trip", f.get("content") == "你好，工作台")
+    check("read reports size", f.get("size") == len("你好，工作台".encode()), f"got {f.get('size')}")
+
+    _, tree = call("GET", f"{base}/workspace/tree?path=", token=admin_token)
+    check("tree lists written file", any(e["name"] == "smoke-hello.txt" for e in tree["entries"]))
+
+    call("POST", f"{base}/workspace/entries",
+         {"parentPath": "", "name": "smoke-dir", "type": "dir"}, token=admin_token)
+    call("PUT", f"{base}/workspace/file",
+         {"path": "smoke-dir/inner.txt", "content": "x"}, token=admin_token)
+    call("POST", f"{base}/workspace/entries/rename",
+         {"path": "smoke-dir/inner.txt", "newName": "renamed.txt"}, token=admin_token)
+    _, sub = call("GET", f"{base}/workspace/tree?path=smoke-dir", token=admin_token)
+    names = [e["name"] for e in sub["entries"]]
+    check("entry create/rename visible in tree", names == ["renamed.txt"], str(names))
+    call("DELETE", f"{base}/workspace/entries?path=smoke-dir/renamed.txt", token=admin_token)
+    call("DELETE", f"{base}/workspace/entries?path=smoke-dir", token=admin_token)
+    _, tree = call("GET", f"{base}/workspace/tree?path=", token=admin_token)
+    check("entries deleted", all(e["name"] != "smoke-dir" for e in tree["entries"]))
+
+    status, _ = call("GET", f"{base}/workspace/file?path=../../etc/passwd",
+                     token=admin_token, expect=None)
+    check("traversal read rejected", status == 400, f"status {status}")
+
+    _, gs = call("GET", f"{base}/workspace/git-status", token=admin_token)
+    check("git status reports branch after auto-init", bool(gs.get("branch")), str(gs)[:80])
+
+    # 发布到远程制品仓（依赖 MinIO；不可达时 502 → 本小节 SKIP，不算失败）。
+    call("POST", f"{base}/workspace/entries",
+         {"parentPath": "", "name": "smoke-publish", "type": "dir"}, token=admin_token)
+    call("PUT", f"{base}/workspace/file",
+         {"path": "smoke-publish/index.html", "content": "<h1>smoke</h1>"}, token=admin_token)
+    status, artifact = call("POST", f"{base}/workspace/publish",
+                            {"path": "smoke-publish", "name": "smoke-workspace.zip"},
+                            token=admin_token, expect=None)
+    if status in (500, 502):
+        print(f"  · MinIO unreachable (status {status}) — workspace publish SKIP")
+    else:
+        check("publish accepted", status == 200 and isinstance(artifact, dict),
+              f"status {status} {str(artifact)[:200]}")
+        if status == 200 and isinstance(artifact, dict):
+            check("published artifact type is workspace", artifact.get("type") == "workspace")
+            _, artifacts = call("GET", f"{base}/artifacts", token=admin_token)
+            check("published artifact listed", any(a["id"] == artifact.get("id") for a in artifacts))
+            call("DELETE", f"{base}/artifacts/{artifact['id']}", token=admin_token)
+    call("DELETE", f"{base}/workspace/entries?path=smoke-publish", token=admin_token)
+    call("DELETE", f"{base}/workspace/entries?path=smoke-hello.txt", token=admin_token)
+
+    # 原型实时渲染：默认跳过（真实 Agent 调用可能长达数分钟），
+    # SMOKE_PROTOTYPE=1 时启用——对话触发 → action_result → 工作区可读回。
+    if os.getenv("SMOKE_PROTOTYPE") == "1":
+        _, chat = call("POST", f"{base}/chat",
+                       {"content": "生成一个只含标题 hello 的最小原型页"},
+                       token=admin_token, timeout=300)
+        ar = ((chat.get("assistantMessage") or {}).get("actionResult") or {})
+        check("prototype action_result kind", ar.get("kind") == "prototype", str(ar)[:120])
+        if ar.get("previewPath"):
+            _, pf = call("GET", f"{base}/workspace/file?path={urllib.parse.quote(ar['previewPath'])}",
+                         token=admin_token)
+            check("prototype previewPath readable", "hello" in str(pf.get("content", ""))[:400])
+    else:
+        print("  · SMOKE_PROTOTYPE 未设置 — 原型生成节 SKIP")
 
 
 def section_artifact_storage(tenant_id: str, admin: dict, product_token: str) -> None:
@@ -1019,6 +1105,9 @@ def main() -> int:
     if only == "artifacts":
         section_artifact_storage(tenant_id, admin, product_token)
         return _summary()
+    if only == "workspace":
+        section_workspace(tenant_id, admin, product_token)
+        return _summary()
 
     print("\n[auth & tenancy]")
     _, tenants = call("GET", "/api/tenants", token=product["token"])
@@ -1123,6 +1212,7 @@ def main() -> int:
         check("product cannot deploy to production", status == 403, f"status {status}")
 
     section_artifact_storage(tenant_id, admin, product_token)
+    section_workspace(tenant_id, admin, product_token)
 
     print("\n[monitoring]")
     _, monitors = call("GET", f"/api/tenants/{tenant_id}/monitors", token=admin["token"])

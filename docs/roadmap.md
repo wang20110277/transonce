@@ -76,6 +76,8 @@ sidebar 可复用的设计资产（`src/` 下）：`fs-tree.ts`（懒加载目�
 
 ## 迭代 2：研发测试工作台（文件 · Git · 终端 · 打开本地）
 
+> **2026-12-13 实施记录**：前半已落地（`docs/superpowers/plans/2026-12-13-local-workbench.md`）——独立全屏「本地工作台」三栏形态（菜单+对话历史 | Agent 对话框 | Studio：文件树/编辑器/sandbox 预览 Web/App 视口切换）、`routers/workspace` + `workspace_fs/git/publish`、`prototype` 意图实时确认渲染、上传远程制品仓桥；终端（PTY/WebSocket）与 Agent 工作区深度联动另立后续计划。远程 DevOps 界面保持不变（仅菜单加「本地工作台」入口）。
+
 参考 sidebar 的整体形态：右侧文件树 + 可编辑查看器 + 底部终端面板 + 只读 Git Graph；但把「宿主 DSH」换成 TransOnce 后端，把「会话」换成「租户成员工作区」。
 
 **后端**（新增 `trans-once/workspace_fs.py`、`workspace_git.py`、`routers/workspace.py`，prefix `/api/tenants/{tid}/workspace`）
@@ -288,6 +290,8 @@ _pool_lock: asyncio.Lock
 ---
 
 ## 迭代 6：原型 Studio（代码即原型 · Web/App 渲染切换）
+
+> **2026-12-13 实施记录**：渲染核心已随本地工作台提前落地——sandbox iframe（无 `allow-same-origin`）+ Web/App(390×844) 视口切换 + 生成端尺寸上限（`workspace_flow.py` 原型节）；Studio 独立视图、多模块拼接器、manifest 目录与静态校验器全表待本迭代继续。
 
 > 2026-12-10 规划。目标：把「需求 → 原型」一步从**描述性 JSON**升级为**可运行的单页应用**——Agent 生成的原型不再是一叠 Card/Badge（`Requirements.tsx` 的 `PrototypePanel` 只能把 pages/flows 渲染成静态卡片），而是真实的前端代码：浏览器里直接渲染、可点击交互，**Web/App 两种外壳形态一键切换**（桌面尺寸 vs 移动 App 尺寸），同一个产物。这就是「代码即原型」：原型不是图纸，是可执行的代码包；后续 `code_requirement` 的正式实现与原型共享同一套文件结构，原型 → 实现是增量演进而不是推倒重来。
 
