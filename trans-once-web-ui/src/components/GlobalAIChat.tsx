@@ -6,10 +6,8 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { api } from "../services/api";
 import { useSession } from "../lib/session";
-import { refreshWorkspace, useWorkspace } from "../lib/store";
-import type { ChatMessage, Conversation } from "../types";
+import { useChatSession } from "../lib/useChatSession";
 
 type ChatEventDetail = { content?: string; context?: Record<string, unknown> };
 
@@ -23,35 +21,16 @@ const SUGGESTIONS = [
 
 export function GlobalAIChat() {
   const tenant = useSession((s) => s.currentTenant);
-  const detail = useWorkspace((s) => s.detail);
-  const user = useSession((s) => s.user);
   const [open, setOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
-  const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
   const [showList, setShowList] = useState(false);
-  const [context, setContext] = useState<Record<string, unknown> | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const tid = tenant?.tenant.id ?? null;
-
-  const agent = detail?.myAgent ?? detail?.agents.find((a) => a.ownerUserId === user?.id);
-
-  useEffect(() => {
-    if (!tid) return;
-    setConversations([]);
-    setActiveId(null);
-    setMessages([]);
-    setContext(null);
-    api.chat.conversations(tid).then((c) => {
-      setConversations(c);
-      if (c[0]) { setActiveId(c[0].id); loadMessages(c[0].id, c[0].context ?? null); }
-    }).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tid]);
+  const session = useChatSession(tid);
+  const {
+    conversations, activeId, messages, agent, input, setInput, loading,
+    context, setContext, error, send, removeConversation, newConversation, openConversation, cancel,
+  } = session;
 
   useEffect(() => {
     const handler = (ev: Event) => {
@@ -71,68 +50,6 @@ export function GlobalAIChat() {
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading, open, minimized]);
-
-  const loadMessages = async (cid: string, ctx?: Record<string, unknown> | null) => {
-    if (!tid) return;
-    setActiveId(cid);
-    if (ctx !== undefined) setContext(ctx);
-    try {
-      setMessages(await api.chat.messages(tid, cid));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  const refreshConversations = async () => {
-    if (!tid) return;
-    try { setConversations(await api.chat.conversations(tid)); } catch { /* ignore */ }
-  };
-
-  const newConversation = () => {
-    setActiveId(null);
-    setMessages([]);
-    setContext(null);
-    setShowList(false);
-  };
-
-  const send = async (text?: string, ctx?: Record<string, unknown>, confirm = false) => {
-    const content = (text ?? input).trim();
-    if (!content || !tid || loading) return;
-    setInput("");
-    setError(null);
-    setLoading(true);
-    const optimistic: ChatMessage = { role: "user", content, createdAt: new Date().toISOString() };
-    setMessages((m) => [...m, optimistic]);
-    try {
-      if (activeId) {
-        const res = await api.chat.send(tid, activeId, content, ctx, confirm);
-        setMessages((m) => [...m.filter((x) => x !== optimistic), res.userMessage, res.assistantMessage]);
-      } else {
-        const res = await api.chat.quick(tid, content, ctx, undefined, confirm);
-        setActiveId(res.conversation.id);
-        setMessages([res.userMessage, res.assistantMessage]);
-        await refreshConversations();
-      }
-      // Actions mutate platform state; refresh the workspace so screens stay in sync.
-      await refreshWorkspace();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setMessages((m) => m.filter((x) => x !== optimistic));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const removeConversation = async (cid: string) => {
-    if (!tid || !confirm("删除这条对话？")) return;
-    try {
-      await api.chat.remove(tid, cid);
-      if (activeId === cid) newConversation();
-      await refreshConversations();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
 
   const contextLabel = context && Object.keys(context).length
     ? String((context as { title?: string }).title ?? (context as { requirementId?: string }).requirementId ?? "已附加页面上下文")
@@ -184,7 +101,7 @@ export function GlobalAIChat() {
                   <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setShowList((s) => !s)}>
                     <MessageSquare className="w-3.5 h-3.5 mr-1" /> 历史 <ChevronDown className={`w-3 h-3 transition-transform ${showList ? "rotate-180" : ""}`} />
                   </Button>
-                  <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={newConversation}><Plus className="w-3.5 h-3.5 mr-1" /> 新对话</Button>
+                  <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { newConversation(); setShowList(false); }}><Plus className="w-3.5 h-3.5 mr-1" /> 新对话</Button>
                   <div className="flex-1" />
                   {activeId && <Button variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground" onClick={() => removeConversation(activeId)}><Trash2 className="w-3.5 h-3.5" /></Button>}
                 </div>
@@ -192,7 +109,7 @@ export function GlobalAIChat() {
                 {showList && (
                   <div className="border-b max-h-[180px] overflow-auto shrink-0 bg-muted/10">
                     {conversations.map((c) => (
-                      <button key={c.id} onClick={() => { loadMessages(c.id, c.context ?? null); setShowList(false); }} className={`w-full text-left px-4 py-2 text-xs hover:bg-muted/40 flex items-center gap-2 ${activeId === c.id ? "bg-primary/5" : ""}`}>
+                      <button key={c.id} onClick={() => { void openConversation(c); setShowList(false); }} className={`w-full text-left px-4 py-2 text-xs hover:bg-muted/40 flex items-center gap-2 ${activeId === c.id ? "bg-primary/5" : ""}`}>
                         <MessageSquare className="w-3 h-3 text-muted-foreground shrink-0" />
                         <span className="truncate flex-1">{c.title}</span>
                         <span className="text-[10px] text-muted-foreground">{new Date(c.updatedAt).toLocaleDateString("zh-CN")}</span>
@@ -304,7 +221,7 @@ export function GlobalAIChat() {
                         size="icon"
                         className="h-9 w-9 rounded-xl shrink-0"
                         title="停止生成"
-                        onClick={() => { api.chat.cancel(tid, activeId).catch(() => {}); }}
+                        onClick={cancel}
                       >
                         <Square className="w-4 h-4" />
                       </Button>
