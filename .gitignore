@@ -11,6 +11,9 @@ __pycache__/
 # Backend runtime logs
 trans-once/logs/
 
+# Local workbench workspaces (user scratch space, git-inited at runtime)
+trans-once/data/
+
 # Node / frontend build
 node_modules/
 trans-once-web-ui/dist/
