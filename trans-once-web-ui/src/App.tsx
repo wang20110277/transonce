@@ -97,7 +97,7 @@ export default function App() {
 
   // 本地工作台是独立全屏形态：不渲染远程 DevOps 外壳（菜单/页头/页脚）。
   if (view === "local" && allowed.has("local")) {
-    return <LocalWorkbench onExit={() => setView("dashboard")} />;
+    return <LocalWorkbench onExit={() => setView("dashboard")} onNavigate={(v) => setView(v)} />;
   }
 
   const render = () => {
