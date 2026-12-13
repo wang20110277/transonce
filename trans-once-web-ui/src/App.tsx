@@ -1,8 +1,6 @@
-import type { ElementType } from "react";
 import { useEffect, useMemo, useState } from "react";
 import {
-  LayoutDashboard, FolderKanban, CalendarClock, FileText, ListChecks, TestTube2,
-  Package, Workflow, Rocket, Server, Activity, Bell, BellRing, Bot, Users, LogOut, GitBranch,
+  Rocket, Bot, Bell, LogOut,
   Building2, ChevronDown, Menu, X, Moon, Sun, Sparkles, ArrowLeftRight, ShieldAlert, UserCog, KeyRound,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -28,71 +26,11 @@ import { Monitoring } from "./views/Monitoring";
 import { Alerts } from "./views/Alerts";
 import { AlertSettings } from "./views/AlertSettings";
 import { MyAgent } from "./views/MyAgent";
+import { LocalWorkbench } from "./views/LocalWorkbench";
+import { NAV, TITLES, type ViewId } from "./lib/nav";
 import { can, clearTenant, logout, refreshSession, selectTenant, useSession } from "./lib/session";
 import { invalidateWorkspace, loadWorkspace, useWorkspace } from "./lib/store";
 import { ErrorBoundary, formatDate } from "./components/common";
-
-type ViewId =
-  | "dashboard" | "projects" | "meetings" | "requirements" | "development"
-  | "testing" | "repos" | "artifacts" | "pipelines" | "deployment" | "environments"
-  | "monitoring" | "alerts" | "alert-settings" | "agents" | "team";
-
-const NAV: { group: string; items: { id: ViewId; label: string; icon: ElementType; perm: string }[] }[] = [
-  { group: "总览", items: [{ id: "dashboard", label: "工作台", icon: LayoutDashboard, perm: "dashboard" }] },
-  {
-    group: "立项",
-    items: [
-      { id: "projects", label: "项目管理", icon: FolderKanban, perm: "projects" },
-    ],
-  },
-  {
-    group: "研发",
-    items: [
-      { id: "meetings", label: "沟通管理", icon: CalendarClock, perm: "meetings" },
-      { id: "requirements", label: "需求管理", icon: FileText, perm: "requirements" },
-      { id: "development", label: "研发管理", icon: ListChecks, perm: "development" },
-      { id: "testing", label: "测试管理", icon: TestTube2, perm: "testing" },
-    ],
-  },
-  {
-    group: "交付",
-    items: [
-      { id: "repos", label: "代码管理", icon: GitBranch, perm: "repos" },
-      { id: "pipelines", label: "持续集成", icon: Workflow, perm: "pipelines" },
-      { id: "artifacts", label: "制品管理", icon: Package, perm: "artifacts" },
-      { id: "deployment", label: "部署管理", icon: Rocket, perm: "deployment" },
-    ],
-  },
-  {
-    group: "运维",
-    items: [
-      { id: "monitoring", label: "运维监控", icon: Activity, perm: "monitoring" },
-      { id: "alerts", label: "告警中心", icon: Bell, perm: "alerts" },
-    ],
-  },
-  {
-    group: "配置",
-    items: [
-      { id: "environments", label: "环境配置", icon: Server, perm: "environments" },
-      { id: "alert-settings", label: "告警配置", icon: BellRing, perm: "alert.channel.manage" },
-    ],
-  },
-  {
-    group: "协作",
-    items: [
-      { id: "agents", label: "智能体", icon: Bot, perm: "agents" },
-      { id: "team", label: "团队管理", icon: Users, perm: "team" },
-    ],
-  },
-];
-
-const TITLES: Record<ViewId, string> = {
-  dashboard: "工作台", projects: "项目管理", meetings: "沟通管理", requirements: "需求管理",
-  development: "研发管理", testing: "测试管理", repos: "代码管理", artifacts: "制品管理", pipelines: "持续集成",
-  deployment: "部署管理", environments: "环境配置", monitoring: "运维监控", alerts: "告警中心",
-  "alert-settings": "告警配置",
-  agents: "智能体", team: "团队管理",
-};
 
 export default function App() {
   const status = useSession((s) => s.status);
@@ -156,6 +94,11 @@ export default function App() {
 
   if (!user) return <Login />;
   if (!tenant) return <TeamSelect />;
+
+  // 本地工作台是独立全屏形态：不渲染远程 DevOps 外壳（菜单/页头/页脚）。
+  if (view === "local" && allowed.has("local")) {
+    return <LocalWorkbench onExit={() => setView("dashboard")} />;
+  }
 
   const render = () => {
     if (!allowed.has(view)) {
