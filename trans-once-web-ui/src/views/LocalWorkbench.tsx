@@ -7,6 +7,7 @@ import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye } from 
 import { Button } from "@/components/ui/button";
 import { ChatPanel } from "../components/chat/ChatPanel";
 import { FileTree } from "../components/workbench/FileTree";
+import { Editor } from "../components/workbench/Editor";
 import { NAV, type ViewId } from "../lib/nav";
 import { can, useSession } from "../lib/session";
 import { useChatSession } from "../lib/useChatSession";
@@ -150,10 +151,12 @@ export function LocalWorkbench({
               refreshKey={refreshKey}
             />
           </div>
-          {/* Task 11-14 填充：编辑器 / 预览 */}
-          <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground">
-            {activePath ? "编辑器接入中…" : "在左侧选择文件打开"}
-          </div>
+          {/* 预览页签内容 Task 13 接入 */}
+          {tab === "editor" ? (
+            <Editor tid={tid ?? ""} path={activePath} onClose={() => setActivePath(null)} />
+          ) : (
+            <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground">预览接入中…</div>
+          )}
         </div>
       </section>
 
