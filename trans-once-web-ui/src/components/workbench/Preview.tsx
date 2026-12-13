@@ -1,11 +1,26 @@
 // 工作台沙箱预览——渲染工作区 HTML 文件（原型实时确认渲染的右栏出口）。
-// 安全边界：iframe sandbox="allow-scripts" 且不带 allow-same-origin（opaque
-// origin，拿不到平台 cookie/localStorage/API 域）；外链资源不加载。
-// 视口切换只改容器（iframe 不重载），桌面 ⇄ 手机(390×844) 一键切换。
+// 安全边界（纵深防御，缺一不可）：
+//   1. iframe sandbox="allow-scripts" 且不带 allow-same-origin —— opaque origin，
+//      平台 cookie/localStorage/API 域全部不可达；
+//   2. srcDoc 前置 CSP meta（default-src 'none'）—— 外链 script/img/beacon、
+//      fetch/XHR 全封，即使浏览器 sandbox 实现有差异也有第二道闸；
+//   3. 不提供「新窗口打开」—— 顶层窗口无法赋予 sandbox，blob: 会继承平台
+//      origin，等于把未信任的生成代码放到平台身份下运行（评审 Critical 项）。
+// 视口切换只改容器 className，iframe 常驻不重挂（交互状态不丢）。
 import { useEffect, useState } from "react";
-import { Eye, Monitor, RefreshCw, ExternalLink, Loader2 } from "lucide-react";
+import { Eye, Monitor, RefreshCw, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
+
+// 运行时叠加的 CSP：内联脚本/样式可用（原型是零依赖单文件），其余全封。
+const PREVIEW_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">`;
+
+function withCsp(html: string): string {
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head([^>]*)>/i, (m) => `${m}\n    ${PREVIEW_CSP}`);
+  }
+  return `${PREVIEW_CSP}\n${html}`;
+}
 
 export function Preview({
   tid,
@@ -50,15 +65,6 @@ export function Preview({
     );
   }
 
-  const openExternal = () => {
-    if (html === null) return;
-    // blob: 新窗口 + 同参 sandbox（新窗口不受本页 CSP 约束，靠 sandbox 属性兜底）
-    const blob = new Blob([html], { type: "text/html" });
-    const url = URL.createObjectURL(blob);
-    window.open(url, "_blank", "noopener,sandbox");
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  };
-
   return (
     <div className="flex-1 min-w-0 flex flex-col">
       <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0">
@@ -80,9 +86,6 @@ export function Preview({
             <span className="leading-none">📱</span> App
           </button>
         </div>
-        <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0" title="新窗口打开" onClick={openExternal}>
-          <ExternalLink className="w-3.5 h-3.5" />
-        </Button>
         <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0" title="重新加载" onClick={() => setReloadTick((t) => t + 1)}>
           <RefreshCw className="w-3.5 h-3.5" />
         </Button>
@@ -95,12 +98,23 @@ export function Preview({
           <div className="flex-1 flex items-center justify-center text-muted-foreground">
             <Loader2 className="w-5 h-5 animate-spin" />
           </div>
-        ) : viewport === "phone" ? (
-          <div className="my-6 w-[390px] h-[844px] max-h-full rounded-[2.2rem] border-[10px] border-zinc-800 dark:border-zinc-700 bg-white shadow-2xl overflow-hidden shrink-0">
-            <iframe key={`${reloadTick}`} title={`preview-${path}`} sandbox="allow-scripts" srcDoc={html ?? ""} className="w-full h-full" />
-          </div>
         ) : (
-          <iframe key={`${reloadTick}`} title={`preview-${path}`} sandbox="allow-scripts" srcDoc={html ?? ""} className="w-full h-full bg-white" />
+          /* 容器随视口切换 className；iframe 常驻同一树位置（key 仅 reloadTick 控制） */
+          <div
+            className={
+              viewport === "phone"
+                ? "my-6 w-[390px] h-[844px] max-h-full rounded-[2.2rem] border-[10px] border-zinc-800 dark:border-zinc-700 bg-white shadow-2xl overflow-hidden shrink-0"
+                : "w-full h-full bg-white"
+            }
+          >
+            <iframe
+              key={reloadTick}
+              title={`preview-${path}`}
+              sandbox="allow-scripts"
+              srcDoc={html === null ? "" : withCsp(html)}
+              className="w-full h-full"
+            />
+          </div>
         )}
       </div>
     </div>

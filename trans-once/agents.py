@@ -350,10 +350,11 @@ def generate_prototype_page(
     system = _prompt(
         "prototype",
         "输出单个 JSON 对象 {files:[{path,content}]}，是一个可直接在浏览器运行的单页原型包："
-        "必须包含 index.html（唯一入口）与若干相对路径 ES module；"
+        "必须包含 index.html（唯一入口），且 index.html 必须自包含——所有 script/style 全部内联，"
+        "不引用任何外部文件（预览沙箱中相对导入不可达，多文件拆分留给正式实现阶段）；"
         "零依赖——禁止引用任何 CDN、外链 script/link、fetch/XHR；"
         "同一份代码需自适应桌面宽屏与 390px 手机视口（用 matchMedia/容器查询）；"
-        "假数据直接写在模块内；文件数 ≤ 40、单文件 ≤ 256 KB、总量 ≤ 512 KB。",
+        "假数据直接写在脚本内；文件数 ≤ 40、单文件 ≤ 256 KB、总量 ≤ 512 KB。",
     )
     result = _run_json(system, f"原型需求：{description}", provider, model)
     if isinstance(result, dict) and isinstance(result.get("files"), list) and result["files"]:

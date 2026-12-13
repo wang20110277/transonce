@@ -22,6 +22,8 @@ import config
 
 # 单次读取的最大字节数；超出仅返回前 max_bytes 并置 truncated=True。
 READ_MAX_BYTES = 256 * 1024
+# 单次写入的最大字节数（读 256 KB、原型 256 KB、制品 2 GB 各有闸，手写亦设闸）。
+WRITE_MAX_BYTES = 10 * 1024 * 1024
 
 
 def workspace_root(tenant_id: str, user_id: str) -> Path:
@@ -123,10 +125,20 @@ def read_file(root: Path, rel_path: str, max_bytes: int = READ_MAX_BYTES) -> dic
 
 
 def write_file_atomic(root: Path, rel_path: str, content: str) -> dict:
-    """原子写：temp sibling + os.replace；失败时清理残片，目标文件保持原样。"""
+    """原子写：temp sibling + os.replace；失败时清理残片，目标文件保持原样。
+
+    结构性非法目标（目录当文件写、路径中段是文件）与超限一律 ValueError
+    ——绝不以 OSError 漏成 500。"""
     target = resolve_in_root(root, rel_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and target.is_dir():
+        raise ValueError("目标是目录，不能按文件写入")
     payload = content.encode("utf-8")
+    if len(payload) > WRITE_MAX_BYTES:
+        raise ValueError(f"写入内容超过上限 {WRITE_MAX_BYTES // (1024 * 1024)} MiB")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"路径中存在非目录段：{exc}") from exc
     tmp = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex[:8]}"
     try:
         with tmp.open("wb") as f:

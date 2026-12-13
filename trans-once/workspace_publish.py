@@ -66,12 +66,17 @@ def publish_path(ctx, root: Path, rel_path: str, name: str | None, requirement_i
         sha = hashlib.sha256(buf.getbuffer())
     else:
         content_type = mimetypes.guess_type(final_name)[0] or "application/octet-stream"
-        payload = target.read_bytes()
-        if not payload:
+        if target.stat().st_size == 0:
             raise ValueError("文件为空")
-        _account(buf, payload, cap)
-        sha.update(payload)
-        buf.write(payload)
+        # 分块读 + 边读边记账：超限在读取中途即中断，不整读大文件进内存。
+        with target.open("rb") as src:
+            while True:
+                chunk = src.read(_CHUNK)
+                if not chunk:
+                    break
+                _account(buf, chunk, cap)
+                sha.update(chunk)
+                buf.write(chunk)
 
     size = buf.getbuffer().nbytes
     buf.seek(0)

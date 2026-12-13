@@ -395,6 +395,22 @@ def run_router_checks() -> None:
         resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=src", headers=hdr)
         check("deleted entry gone from tree", resp.json()["entries"] == [])
 
+        print("\n[router: structural write targets rejected as 400]")
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "src", "content": "dir-as-file"}, headers=hdr)
+        check("PUT onto existing directory rejected 400 (not 500)", resp.status_code == 400, f"{resp.status_code} {resp.text[:80]}")
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "hello.txt/nested.txt", "content": "under-file"}, headers=hdr)
+        check("PUT under a file path rejected 400 (not 500)", resp.status_code == 400, f"{resp.status_code} {resp.text[:80]}")
+        import routers.workspace as _ws_mod
+        with patch.object(_ws_mod.workspace_fs, "WRITE_MAX_BYTES", 8):
+            resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                              json={"path": "big-put.txt", "content": "x" * 100}, headers=hdr)
+        check("PUT over write cap rejected 400", resp.status_code == 400, f"{resp.status_code}")
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "ok-put.txt", "content": "small"}, headers=hdr)
+        check("PUT under cap still works", resp.status_code == 200, f"{resp.status_code}")
+
         print("\n[router: sanitization at the API boundary]")
         resp = client.get(f"/api/tenants/{TENANT}/workspace/file?path=../../etc/passwd", headers=hdr)
         check("traversal read rejected 400", resp.status_code == 400, str(resp.status_code))
@@ -567,6 +583,10 @@ def run_publish_checks() -> None:
             resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
                                json={"path": "proj"}, headers=hdr)
         check("over-cap publish rejected 400", resp.status_code == 400, str(resp.status_code))
+        with patch.object(workspace_publish.config, "MINIO_MAX_ARTIFACT_BYTES", 4):
+            resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                               json={"path": "report.md"}, headers=hdr)
+        check("over-cap single-file publish rejected 400", resp.status_code == 400, str(resp.status_code))
 
         def _boom(key, source, length, content_type="application/octet-stream"):
             raise storage_module.StorageError("minio down")
