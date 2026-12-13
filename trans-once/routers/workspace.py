@@ -6,8 +6,10 @@
 """
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
+import storage
 import workspace_fs
 import workspace_git
+import workspace_publish
 from deps import get_current_user, load_tenant_context, log_activity
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}", tags=["workspace"])
@@ -91,6 +93,29 @@ def rename_entry(tenant_id: str, body: dict = Body(...), user: dict = Depends(ge
         raise _bad_request(exc)
     log_activity(ctx, "workspace.entry_renamed", {"path": path, "newName": new_name})
     return {"ok": True}
+
+
+@router.post("/workspace/publish")
+def publish(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    path = (body.get("path") or "").strip()
+    name = (body.get("name") or "").strip() or None
+    requirement_id = (body.get("requirementId") or "").strip() or None
+    if not path:
+        raise HTTPException(400, "path 为必填")
+    ctx = load_tenant_context(user, tenant_id, "artifact.upload")
+    root = workspace_fs.workspace_root(tenant_id, str(ctx.user["id"]))
+    try:
+        artifact = workspace_publish.publish_path(ctx, root, path, name, requirement_id)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except storage.StorageError as e:
+        raise HTTPException(502, f"对象存储不可用：{e}") from e
+    except RuntimeError as e:
+        raise HTTPException(500, str(e)) from e
+    log_activity(ctx, "workspace.published", {
+        "artifactId": artifact["id"], "path": path, "name": artifact["name"], "size": artifact["sizeBytes"],
+    })
+    return artifact
 
 
 @router.delete("/workspace/entries")

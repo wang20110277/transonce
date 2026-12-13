@@ -171,6 +171,7 @@ def main() -> int:
 
     run_git_checks()
     run_router_checks()
+    run_publish_checks()
 
     total = passed + len(failed)
     print(f"\nworkspace_flow: {passed}/{total} passed")
@@ -434,5 +435,147 @@ def patch_attr(obj, attr: str, value):
     return patch.object(obj, attr, value)
 
 
+
+
+# --- 发布桥离线检查（Task 4）---------------------------------------------
+
+pub_objects: dict[str, bytes] = {}
+pub_artifacts: dict[str, dict] = {}
+pub_activity: list[tuple] = []
+
+
+def run_publish_checks() -> None:
+    import hashlib
+    import io as _io
+    from unittest.mock import patch
+
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+
+    import routers.workspace as workspace_router
+    import storage as storage_module
+    import workspace_publish
+
+    def _pub_put(key: str, source, length: int, content_type: str = "application/octet-stream"):
+        data = source.read()
+        assert len(data) == length, "put_stream length mismatch"
+        pub_objects[key] = data
+
+    def _pub_fetch_one(sql: str, args=None):
+        return None
+
+    def _pub_returning(sql: str, args=None):
+        if "INSERT INTO artifacts" in sql:
+            # INSERT 参数序：id, tenant, requirement, name, version, checksum, key, size, ctype, uploader
+            # （type 是 SQL 字面量 'workspace'，不占参数位）。
+            aid = args[0]
+            row = {
+                "id": aid, "tenant_id": args[1], "requirement_id": args[2], "name": args[3],
+                "type": "workspace", "version": args[4], "content": None, "checksum": args[5],
+                "status": "ready", "repo_url": None, "storage_key": args[6], "size_bytes": args[7],
+                "content_type": args[8], "uploaded_by": args[9], "uploaded_at": None,
+                "created_at": None,
+            }
+            pub_artifacts[aid] = row
+            return row
+        return None
+
+    class _PubCtx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    api_root = Path(tempfile.mkdtemp(prefix="workspace-pub-")) / "ws"
+
+    def _fake_ws_root(tenant_id: str, user_id: str) -> Path:
+        api_root.mkdir(parents=True, exist_ok=True)
+        return api_root
+
+    def _fake_load_pub(user, tenant_id, permission=None):
+        if tenant_id != TENANT:
+            raise HTTPException(404, "租户不存在")
+        return _PubCtx()
+
+    app = FastAPI()
+    app.dependency_overrides[workspace_router.get_current_user] = _fake_user
+    app.include_router(workspace_router.router)
+
+    patches = [
+        patch.object(workspace_publish.storage, "put_stream", _pub_put),
+        patch.object(workspace_publish.db, "fetch_one", _pub_fetch_one),
+        patch.object(workspace_publish.db, "execute_returning", _pub_returning),
+        patch.object(workspace_router.workspace_fs, "workspace_root", _fake_ws_root),
+        patch.object(workspace_router, "load_tenant_context", _fake_load_pub),
+        patch.object(workspace_router, "log_activity", lambda ctx, t, p=None, **k: pub_activity.append((t, p or {}))),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        client = TestClient(app)
+        hdr = {"Authorization": f"Bearer {TOKEN}"}
+
+        print("\n[publish: directory -> zip artifact]")
+        proj = api_root / "proj"
+        proj.mkdir(parents=True)
+        (proj / "index.html").write_text("<h1>hi</h1>", encoding="utf-8")
+        (proj / "assets").mkdir()
+        (proj / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                           json={"path": "proj"}, headers=hdr)
+        check("publish dir is 200", resp.status_code == 200, f"{resp.status_code} {resp.text[:120]}")
+        row = resp.json()
+        check("artifact type is workspace", row.get("type") == "workspace", str(row.get("type")))
+        check("default name derived from dir with zip suffix",
+              bool(row.get("name", "").startswith("proj-")) and row["name"].endswith(".zip"), str(row.get("name")))
+        key = next((k for k in pub_objects if f"/artifacts/{row['id']}/" in k), "")
+        check("object key tenant-prefixed artifact shape",
+              key == f"tenants/{TENANT}/artifacts/{row['id']}/{row['name']}", key)
+        check("artifact row hides storage_key (masking discipline)",
+              "storageKey" not in row and "storage_key" not in row)
+        check("checksum is server-computed sha256 of stored bytes",
+              row.get("checksum") == "sha256:" + hashlib.sha256(pub_objects[key]).hexdigest(), str(row.get("checksum")))
+        check("size matches stored object", row.get("sizeBytes") == len(pub_objects[key]) or row.get("size_bytes") == len(pub_objects[key]))
+        check("publish logged to activity", any(a[0] == "workspace.published" for a in pub_activity))
+
+        print("\n[publish: single file -> raw artifact]")
+        (api_root / "report.md").write_text("# 报告", encoding="utf-8")
+        pub_activity.clear()
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                           json={"path": "report.md", "name": "周报.md"}, headers=hdr)
+        check("publish file is 200", resp.status_code == 200, f"{resp.status_code} {resp.text[:120]}")
+        row = resp.json()
+        check("provided name honored", row.get("name") == "周报.md", str(row.get("name")))
+        key2 = next((k for k in pub_objects if f"/artifacts/{row['id']}/" in k), "")
+        check("raw content stored unzipped", pub_objects.get(key2) == "# 报告".encode("utf-8"))
+
+        print("\n[publish: validation and failure paths]")
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                           json={"path": "nope-dir"}, headers=hdr)
+        check("missing path rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                           json={"path": "../outside", "name": "x.zip"}, headers=hdr)
+        check("traversal path rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                           json={"path": "proj", "name": "bad/name.zip"}, headers=hdr)
+        check("separator in provided name rejected 400", resp.status_code == 400, str(resp.status_code))
+        empty = api_root / "empty-dir"
+        empty.mkdir()
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                           json={"path": "empty-dir"}, headers=hdr)
+        check("empty dir rejected 400", resp.status_code == 400, str(resp.status_code))
+        with patch.object(workspace_publish.config, "MINIO_MAX_ARTIFACT_BYTES", 8):
+            resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                               json={"path": "proj"}, headers=hdr)
+        check("over-cap publish rejected 400", resp.status_code == 400, str(resp.status_code))
+
+        def _boom(key, source, length, content_type="application/octet-stream"):
+            raise storage_module.StorageError("minio down")
+
+        with patch.object(workspace_publish.storage, "put_stream", _boom):
+            resp = client.post(f"/api/tenants/{TENANT}/workspace/publish",
+                               json={"path": "report.md"}, headers=hdr)
+        check("storage failure surfaces 502", resp.status_code == 502, str(resp.status_code))
+    finally:
+        for p in patches:
+            p.stop()
 if __name__ == "__main__":
     raise SystemExit(main())
