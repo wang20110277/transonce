@@ -14,7 +14,16 @@ const SUGGESTIONS = [
   "检查当前环境与告警状态",
 ];
 
-export function ChatPanel({ session, className }: { session: ChatSession; className?: string }) {
+export function ChatPanel({
+  session,
+  className,
+  onActionResult,
+}: {
+  session: ChatSession;
+  className?: string;
+  /** 收到新的带动作结果的 assistant 消息时回调（本地工作台用于联动右栏预览）。 */
+  onActionResult?: (result: { kind: string } & Record<string, unknown>) => void;
+}) {
   const {
     messages, input, setInput, loading, context, setContext, error,
     activeId, send, cancel,
@@ -24,6 +33,15 @@ export function ChatPanel({ session, className }: { session: ChatSession; classN
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
+
+  useEffect(() => {
+    if (!onActionResult || !messages.length) return;
+    const last = messages[messages.length - 1];
+    if (last?.role === "assistant" && last.actionResult?.kind) {
+      onActionResult(last.actionResult as { kind: string } & Record<string, unknown>);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages]);
 
   const contextLabel = context && Object.keys(context).length
     ? String((context as { title?: string }).title ?? (context as { requirementId?: string }).requirementId ?? "已附加页面上下文")

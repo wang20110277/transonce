@@ -120,7 +120,18 @@ export function LocalWorkbench({
             <p className="text-[10px] text-muted-foreground">以你的权限工作 · 产出直接落在右侧工作区</p>
           </div>
         </div>
-        <ChatPanel session={session} className="flex-1 min-h-0" />
+        <ChatPanel
+          session={session}
+          className="flex-1 min-h-0"
+          onActionResult={(result) => {
+            // 实时确认渲染闭环：原型动作 → 右栏切预览 + 文件树刷新（每回合即时）。
+            if (result.kind === "prototype" && typeof result.previewPath === "string") {
+              setPreviewPath(result.previewPath);
+              setTab("preview");
+              setRefreshKey((k) => k + 1);
+            }
+          }}
+        />
       </section>
 
       {/* 右栏：Studio 工作台 */}
