@@ -169,6 +169,8 @@ def main() -> int:
     finally:
         with_patch.stop()
 
+    run_router_checks()
+
     total = passed + len(failed)
     print(f"\nworkspace_flow: {passed}/{total} passed")
     if failed:
@@ -176,6 +178,157 @@ def main() -> int:
         for name in failed:
             print(f"  - {name}")
     return 1 if failed else 0
+
+
+# --- 路由层离线检查（Task 2）---------------------------------------------
+
+TOKEN = "offline-test-token"
+TENANT = "11111111-1111-1111-1111-111111111111"
+OTHER_TENANT = "99999999-9999-9999-9999-999999999999"
+USER = {"id": "22222222-2222-2222-2222-222222222222", "name": "离线测试", "is_super_admin": False}
+
+# 当前伪造上下文持有的权限（测试中按需改写以验证 403 路径）。
+ctx_permissions: set[str] = set()
+activity_log: list[tuple] = []
+
+
+def _fake_user():
+    return USER
+
+
+class _Ctx:
+    def __init__(self, tenant_id: str):
+        self.tenant = {"id": tenant_id}
+        self.user = USER
+        self.is_tenant_admin = False
+        self.is_super_admin = False
+        self.permissions = list(ctx_permissions)
+
+    def has(self, permission: str) -> bool:
+        return permission in ctx_permissions
+
+    def require(self, permission: str) -> None:
+        if not self.has(permission):
+            from fastapi import HTTPException
+
+            raise HTTPException(403, f"缺少权限: {permission}")
+
+
+def _fake_load(user, tenant_id, permission=None):
+    from fastapi import HTTPException
+
+    if tenant_id != TENANT:
+        raise HTTPException(404, "租户不存在")
+    ctx = _Ctx(tenant_id)
+    if permission:
+        ctx.require(permission)
+    return ctx
+
+
+def _fake_activity(ctx, type_, payload=None, **kwargs):
+    activity_log.append((type_, payload or {}))
+
+
+def run_router_checks() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from unittest.mock import patch
+
+    import routers.workspace as workspace_router
+
+    def _build_app():
+        app = FastAPI()
+        app.dependency_overrides[workspace_router.get_current_user] = _fake_user
+        app.include_router(workspace_router.router)
+        return app
+
+    api_root = Path(tempfile.mkdtemp(prefix="workspace-router-")) / "ws"
+
+    def _fake_ws_root(tenant_id: str, user_id: str) -> Path:
+        api_root.mkdir(parents=True, exist_ok=True)  # 对齐真实现的惰性建根
+        return api_root
+
+    patches = [
+        patch.object(workspace_router.workspace_fs, "workspace_root", _fake_ws_root),
+        patch.object(workspace_router, "load_tenant_context", _fake_load),
+        patch.object(workspace_router, "log_activity", _fake_activity),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        client = TestClient(_build_app())
+        hdr = {"Authorization": f"Bearer {TOKEN}"}
+
+        print("\n[router: tree and file round-trip]")
+        ctx_permissions.clear()
+        ctx_permissions.update({"workspace.read", "workspace.write"})
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
+        check("empty root tree is 200 with empty entries",
+              resp.status_code == 200 and resp.json()["entries"] == [], f"{resp.status_code} {resp.text[:80]}")
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "hello.txt", "content": "你好 transonce"}, headers=hdr)
+        check("PUT file returns size", resp.status_code == 200 and resp.json()["size"] == len("你好 transonce".encode()), f"{resp.status_code}")
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/file?path=hello.txt", headers=hdr)
+        check("GET file round-trips content", resp.status_code == 200 and resp.json()["content"] == "你好 transonce")
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
+        check("tree now lists the file",
+              resp.status_code == 200 and any(e["name"] == "hello.txt" for e in resp.json()["entries"]))
+
+        print("\n[router: entries create / rename / delete]")
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/entries",
+                           json={"parentPath": "", "name": "src", "type": "dir"}, headers=hdr)
+        check("create dir is 200", resp.status_code == 200, f"{resp.status_code} {resp.text[:80]}")
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "src/app.py", "content": "print(1)"}, headers=hdr)
+        check("PUT into created dir works", resp.status_code == 200)
+        activity_log.clear()
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/entries/rename",
+                           json={"path": "src/app.py", "newName": "main.py"}, headers=hdr)
+        check("rename is 200", resp.status_code == 200, f"{resp.status_code} {resp.text[:80]}")
+        check("rename logged to activity", any(a[0] == "workspace.entry_renamed" for a in activity_log))
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=src", headers=hdr)
+        names = [e["name"] for e in resp.json()["entries"]]
+        check("rename visible in tree", "main.py" in names and "app.py" not in names, str(names))
+        activity_log.clear()
+        resp = client.delete(f"/api/tenants/{TENANT}/workspace/entries?path=src/main.py", headers=hdr)
+        check("delete is 200", resp.status_code == 200, f"{resp.status_code} {resp.text[:80]}")
+        check("delete logged to activity", any(a[0] == "workspace.entry_deleted" for a in activity_log))
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=src", headers=hdr)
+        check("deleted entry gone from tree", resp.json()["entries"] == [])
+
+        print("\n[router: sanitization at the API boundary]")
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/file?path=../../etc/passwd", headers=hdr)
+        check("traversal read rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "a/../b", "content": "x"}, headers=hdr)
+        check("traversal write rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/entries",
+                           json={"parentPath": "", "name": "bad/name", "type": "file"}, headers=hdr)
+        check("separator in new name rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/entries/rename",
+                           json={"path": "", "newName": "nope"}, headers=hdr)
+        check("root rename rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.delete(f"/api/tenants/{TENANT}/workspace/entries?path=", headers=hdr)
+        check("root delete rejected 400", resp.status_code == 400, str(resp.status_code))
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/file?path=src", headers=hdr)
+        check("reading a directory rejected 400", resp.status_code == 400, str(resp.status_code))
+
+        print("\n[router: tenancy and permission gates]")
+        resp = client.get(f"/api/tenants/{OTHER_TENANT}/workspace/tree?path=", headers=hdr)
+        check("cross-tenant access 404", resp.status_code == 404, str(resp.status_code))
+        ctx_permissions.clear()
+        ctx_permissions.add("workspace.read")
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
+        check("read-only member can list tree", resp.status_code == 200, str(resp.status_code))
+        resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
+                          json={"path": "nope.txt", "content": "x"}, headers=hdr)
+        check("read-only member cannot write (403)", resp.status_code == 403, str(resp.status_code))
+        ctx_permissions.clear()
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
+        check("no permission member blocked (403)", resp.status_code == 403, str(resp.status_code))
+    finally:
+        for p in patches:
+            p.stop()
 
 
 def patch_attr(obj, attr: str, value):

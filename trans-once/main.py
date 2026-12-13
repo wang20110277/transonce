@@ -17,7 +17,7 @@ import agents
 import db
 import storage
 from config import CORS_ORIGINS, SEED_ADMIN
-from routers import agent_runtime, agentchat, auth, coderepos, devops, pipeline, projects, tenants
+from routers import agent_runtime, agentchat, auth, coderepos, devops, pipeline, projects, tenants, workspace
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("transonce")
@@ -59,6 +59,7 @@ app.include_router(pipeline.router)
 app.include_router(devops.router)
 app.include_router(coderepos.router)
 app.include_router(agentchat.router)
+app.include_router(workspace.router)
 
 
 @app.get("/")

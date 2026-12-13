@@ -68,6 +68,7 @@ PERMISSIONS = [
     {"id": "requirements", "label": "需求管理", "group": "菜单"},
     {"id": "design", "label": "原型与架构", "group": "菜单"},
     {"id": "development", "label": "研发管理", "group": "菜单"},
+    {"id": "workspace", "label": "本地工作台", "group": "菜单"},
     {"id": "testing", "label": "测试管理", "group": "菜单"},
     {"id": "repos", "label": "代码管理", "group": "菜单"},
     {"id": "artifacts", "label": "制品管理", "group": "菜单"},
@@ -90,6 +91,8 @@ PERMISSIONS = [
     {"id": "repo.approve", "label": "审批代码库权限", "group": "敏感操作"},
     {"id": "alert.channel.manage", "label": "告警通道配置", "group": "敏感操作"},
     {"id": "artifact.upload", "label": "上传制品文件", "group": "敏感操作"},
+    {"id": "workspace.read", "label": "读取工作区文件", "group": "敏感操作"},
+    {"id": "workspace.write", "label": "写入工作区文件", "group": "敏感操作"},
 ]
 
 MENU_PERMISSIONS = [p["id"] for p in PERMISSIONS if p["group"] == "菜单"]
@@ -116,7 +119,7 @@ ROLE_PRESETS = [
         "description": "会议、需求、原型架构与研发协作",
         "permissions": [
             "dashboard", "projects", "meetings", "requirements", "design",
-            "development", "testing", "repos", "artifacts", "agents",
+            "development", "testing", "repos", "artifacts", "agents", "workspace",
         ],
     },
     {
@@ -125,14 +128,14 @@ ROLE_PRESETS = [
         "permissions": [
             "dashboard", "projects", "meetings", "requirements", "design",
             "development", "testing", "repos", "artifacts", "pipelines", "agents",
-            "artifact.upload",
+            "artifact.upload", "workspace", "workspace.read", "workspace.write",
         ],
     },
     {
         "name": "测试工程师",
         "description": "需求验收、测试用例与测试执行",
         "permissions": [
-            "dashboard", "requirements", "design", "testing", "repos", "artifacts", "agents",
+            "dashboard", "requirements", "design", "testing", "repos", "artifacts", "agents", "workspace",
         ],
     },
     {
