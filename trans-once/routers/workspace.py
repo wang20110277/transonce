@@ -7,6 +7,7 @@
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 import workspace_fs
+import workspace_git
 from deps import get_current_user, load_tenant_context, log_activity
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}", tags=["workspace"])
@@ -25,6 +26,13 @@ def tree(tenant_id: str, path: str = Query(default=""), user: dict = Depends(get
     except ValueError as exc:
         raise _bad_request(exc)
     return {"path": path, "entries": entries}
+
+
+@router.get("/workspace/git-status")
+def git_status(tenant_id: str, user: dict = Depends(get_current_user)):
+    load_tenant_context(user, tenant_id, "workspace.read")
+    root = workspace_fs.workspace_root(tenant_id, str(user["id"]))
+    return workspace_git.git_status(root)
 
 
 @router.get("/workspace/file")

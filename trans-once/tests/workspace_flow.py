@@ -169,6 +169,7 @@ def main() -> int:
     finally:
         with_patch.stop()
 
+    run_git_checks()
     run_router_checks()
 
     total = passed + len(failed)
@@ -227,6 +228,102 @@ def _fake_load(user, tenant_id, permission=None):
 
 def _fake_activity(ctx, type_, payload=None, **kwargs):
     activity_log.append((type_, payload or {}))
+
+
+def run_git_checks() -> None:
+    import subprocess
+    from unittest.mock import patch
+
+    import workspace_git as wgit
+
+    print("\n[git: porcelain v2 -z parsing]")
+    # 镜像真实 porcelain v2 -z 输出：记录 NUL 结尾、字段单空格分隔、无 tab；
+    # 改名记录额外跟一段 NUL 结尾的原路径。
+    payload = (
+        b"# branch.abbrev main\x00"
+        b"# branch.head main\x00"
+        b"1 M. N... 100644 100644 100644 aaaa bbbb staged-only.txt\x00"
+        b"1 .M N... 100644 100644 100644 aaaa bbbb modified only.txt\x00"
+        b"1 MM N... 100644 100644 100644 aaaa bbbb both.txt\x00"
+        b"? untracked.txt\x00"
+        b"2 R. N... 100644 100644 100644 aaaa bbbb R100 renamed.txt\x00old-name.txt\x00"
+    )
+    parsed = wgit.parse_porcelain_z(payload)
+    check("branch head parsed", parsed["branch"] == "main", str(parsed.get("branch")))
+    check("staged-only classified staged", parsed["entries"].get("staged-only.txt") == "staged")
+    check("modified-only classified modified", parsed["entries"].get("modified only.txt") == "modified")
+    check("staged+modified prefers staged", parsed["entries"].get("both.txt") == "staged")
+    check("untracked classified", parsed["entries"].get("untracked.txt") == "untracked")
+    check("rename record maps to new path", parsed["entries"].get("renamed.txt") == "staged")
+    check("rename old path not an entry", "old-name.txt" not in parsed["entries"])
+    detached = wgit.parse_porcelain_z(b"# branch.head (detached)\x00")
+    check("detached head surfaced", detached["branch"] == "(detached)")
+    check("empty payload is inert", wgit.parse_porcelain_z(b"") == {"branch": None, "entries": {}})
+
+    print("\n[git: real repository and degradation]")
+    repo = Path(tempfile.mkdtemp(prefix="workspace-git-"))
+
+    def _git(*args: str):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=15)
+
+    _git("init", "-q")
+    _git("config", "user.email", "t@local")
+    _git("config", "user.name", "t")
+    (repo / "committed.txt").write_text("v1", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "init")
+    (repo / "committed.txt").write_text("v2", encoding="utf-8")      # 工作区改动
+    (repo / "to-stage.txt").write_text("s", encoding="utf-8")
+    _git("add", "to-stage.txt")                                       # 已暂存
+    (repo / "fresh.txt").write_text("f", encoding="utf-8")            # 未跟踪
+    status = wgit.git_status(repo)
+    check("real repo branch is a name", bool(status["branch"]) and status["branch"] != "(detached)", str(status["branch"]))
+    check("modified detected", status["entries"].get("committed.txt") == "modified")
+    check("staged detected", status["entries"].get("to-stage.txt") == "staged")
+    check("untracked detected", status["entries"].get("fresh.txt") == "untracked")
+    empty_dir = Path(tempfile.mkdtemp(prefix="workspace-git-empty-"))
+    check("non-repo dir degrades to empty status", wgit.git_status(empty_dir) == {"branch": None, "entries": {}})
+    with patch.object(wgit.subprocess, "run", side_effect=FileNotFoundError("no git")):
+        check("missing git binary degrades to empty status",
+              wgit.git_status(repo) == {"branch": None, "entries": {}})
+
+    # 路由端点：git-status 挂在 workspace.read 之后
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import routers.workspace as workspace_router
+
+    app = FastAPI()
+    app.dependency_overrides[workspace_router.get_current_user] = _fake_user
+    app.include_router(workspace_router.router)
+    from unittest.mock import patch as _patch
+
+    api_root = Path(tempfile.mkdtemp(prefix="workspace-git-api-")) / "ws"
+
+    def _fake_ws_root(tenant_id: str, user_id: str) -> Path:
+        api_root.mkdir(parents=True, exist_ok=True)
+        if not (api_root / ".git").exists():
+            subprocess.run(["git", "init", "-q", str(api_root)], check=True, capture_output=True, timeout=15)
+        return api_root
+
+    ctx_permissions.clear()
+    ctx_permissions.update({"workspace.read"})
+    p1 = _patch.object(workspace_router.workspace_fs, "workspace_root", _fake_ws_root)
+    p2 = _patch.object(workspace_router, "load_tenant_context", _fake_load)
+    p3 = _patch.object(workspace_router, "log_activity", _fake_activity)
+    for p in (p1, p2, p3):
+        p.start()
+    try:
+        client = TestClient(app)
+        hdr = {"Authorization": f"Bearer {TOKEN}"}
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/git-status", headers=hdr)
+        body = resp.json()
+        check("git-status endpoint 200 with branch",
+              resp.status_code == 200 and body["branch"] is not None, f"{resp.status_code} {resp.text[:80]}")
+        check("git-status entries dict present", isinstance(body.get("entries"), dict))
+    finally:
+        for p in (p1, p2, p3):
+            p.stop()
 
 
 def run_router_checks() -> None:
