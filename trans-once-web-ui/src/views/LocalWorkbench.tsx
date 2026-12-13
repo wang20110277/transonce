@@ -3,14 +3,17 @@
 // 「本地」= 平台服务器本机工作区；远程 DevOps 外壳不在此渲染，
 // 通过 onNavigate / onExit 跳回远程视图。
 import { useState } from "react";
-import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye } from "lucide-react";
+import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye, Upload, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Modal } from "../components/TeamSelect";
 import { ChatPanel } from "../components/chat/ChatPanel";
 import { FileTree } from "../components/workbench/FileTree";
 import { Editor } from "../components/workbench/Editor";
 import { Preview } from "../components/workbench/Preview";
+import { api } from "../services/api";
 import { NAV, type ViewId } from "../lib/nav";
 import { can, useSession } from "../lib/session";
+import { refreshWorkspace } from "../lib/store";
 import { useChatSession } from "../lib/useChatSession";
 
 export function LocalWorkbench({
@@ -29,6 +32,36 @@ export function LocalWorkbench({
   const [activePath, setActivePath] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [publish, setPublish] = useState<{ path: string; isDir: boolean; name: string } | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const openPublish = (path: string, isDir: boolean) => {
+    const base = path.split("/").pop() ?? path;
+    const stamp = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const suffix = `${stamp.getFullYear()}${pad(stamp.getMonth() + 1)}${pad(stamp.getDate())}-${pad(stamp.getHours())}${pad(stamp.getMinutes())}`;
+    setPublishError(null);
+    setPublish({ path, isDir, name: isDir ? `${base}-${suffix}.zip` : base });
+  };
+
+  const doPublish = async () => {
+    if (!publish || publishing) return;
+    setPublishing(true);
+    setPublishError(null);
+    try {
+      const artifact = await api.workspace.publish(tid ?? "", publish.path, publish.name || undefined);
+      setPublish(null);
+      setToast(`已上传「${artifact.name}」到远程制品仓`);
+      setTimeout(() => setToast(null), 3500);
+      await refreshWorkspace();
+    } catch (e) {
+      setPublishError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPublishing(false);
+    }
+  };
 
   if (!tenant || !user) return null;
 
@@ -170,6 +203,7 @@ export function LocalWorkbench({
                 }
               }}
               refreshKey={refreshKey}
+              onPublish={openPublish}
             />
           </div>
           {tab === "editor" ? (
@@ -181,6 +215,39 @@ export function LocalWorkbench({
       </section>
 
     </div>
+
+    {/* 上传到远程：发布确认弹层（这一步才算「确认」——本地迭代免确认，归档需显式动作） */}
+    {publish && (
+      <Modal title="上传工作成果到远程" onClose={() => (publishing ? undefined : setPublish(null))}>
+        <div className="space-y-3 text-sm">
+          <p className="text-muted-foreground">
+            将{publish.isDir ? "打包目录" : "上传文件"}「{publish.path}」到远程「制品管理」，供团队协作与流水线使用。
+          </p>
+          <label className="block space-y-1">
+            <span className="text-xs text-muted-foreground">制品名称</span>
+            <input
+              value={publish.name}
+              onChange={(e) => setPublish({ ...publish, name: e.target.value })}
+              className="w-full rounded-lg border bg-background px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring"
+            />
+          </label>
+          {publishError && <p className="text-xs text-destructive">{publishError}</p>}
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" disabled={publishing} onClick={() => setPublish(null)}>取消</Button>
+            <Button size="sm" disabled={publishing || !publish.name.trim()} onClick={() => void doPublish()}>
+              {publishing ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <Upload className="w-3.5 h-3.5 mr-1" />}
+              确认上传
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    )}
+
+    {toast && (
+      <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-full bg-foreground text-background px-4 py-2 text-xs shadow-lg">
+        {toast}
+      </div>
+    )}
 
     {/* 窄屏守卫：本地工作台面向桌面尺寸 */}
     <div className="fixed inset-0 z-40 lg:hidden flex-col items-center justify-center gap-3 bg-background text-foreground p-8 text-center flex">
