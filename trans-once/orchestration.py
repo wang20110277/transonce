@@ -14,6 +14,7 @@ import alert_notify
 import db
 import net_guard
 import serializers
+import workspace_fs
 from deps import TenantContext, log_activity
 from security import decrypt_secret
 
@@ -595,6 +596,9 @@ def autopilot(
 
 INTENTS = [
     ("autopilot", ("全流程", "全链路", "端到端", "一键", "autopilot", "全部跑", "自动化完成")),
+    # prototype 在 design 之前匹配：消息里出现「原型」默认走本地工作台实时预览生成，
+    # 说到「架构」才落需求设计链路（两条链路共享「原型」一词，按优先级区分）。
+    ("prototype", ("原型", "界面原型", "页面设计", "原型页", "prototype page")),
     ("design", ("原型", "架构", "设计", "prototype", "architecture")),
     ("breakdown", ("拆解", "任务", "分解", "breakdown")),
     ("code", ("编码", "代码", "开发", "实现", "code")),
@@ -608,6 +612,79 @@ INTENTS = [
 
 # Intents that mutate external state and therefore need explicit confirmation.
 CONFIRM_INTENTS = {"deploy", "autopilot"}
+
+# 原型包上限（生成端硬闸，防 Agent 失控输出撑爆工作区/预览）。
+PROTOTYPE_MAX_FILES = 40
+PROTOTYPE_MAX_FILE_BYTES = 256 * 1024
+PROTOTYPE_MAX_TOTAL_BYTES = 512 * 1024
+
+
+def _prototype_slug(message: str) -> str:
+    """消息 → 目录名：仅保留字母数字/中文/连字符下划线，其余折叠为 -。"""
+    import re
+
+    slug = re.sub(r"[^0-9A-Za-z一-鿿_-]+", "-", message.strip())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    return slug[:16] or "prototype"
+
+
+def _handle_prototype(ctx: TenantContext, message: str, agent: dict | None = None) -> tuple[str, dict]:
+    """原型意图：Agent 生成零依赖单页包，经三重校验后落工作区 prototypes/<slug>/。
+
+    工作区有 git 可回退，迭代免确认（Stitch 式手感）；「确认」发生在
+    上传远程制品仓那一步（workspace.publish）。任何校验不过抛 ValueError，
+    由 handle_chat 外层 except 降级为文本回复——坏包永不阻塞对话。
+    """
+    bundle = agents.generate_prototype_page(
+        message, (agent or {}).get("provider"), (agent or {}).get("model") or None,
+    )
+    files = bundle.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("原型包没有文件")
+    if len(files) > PROTOTYPE_MAX_FILES:
+        raise ValueError(f"原型包文件数超过上限 {PROTOTYPE_MAX_FILES}")
+    if not any(f.get("path") == "index.html" for f in files):
+        raise ValueError("原型包缺少 index.html 入口")
+
+    slug = _prototype_slug(message)
+    rel_dir = f"prototypes/{slug}"
+    total = 0
+    plan: list[tuple[str, str]] = []
+    for f in files:
+        path = f.get("path")
+        content = f.get("content")
+        if not isinstance(path, str) or not path:
+            raise ValueError("原型包存在空文件路径")
+        if not isinstance(content, str):
+            raise ValueError(f"文件 {path} 的内容不是文本")
+        size = len(content.encode("utf-8"))
+        if size > PROTOTYPE_MAX_FILE_BYTES:
+            raise ValueError(f"文件 {path} 超过单文件上限 256 KB")
+        total += size
+        if total > PROTOTYPE_MAX_TOTAL_BYTES:
+            raise ValueError("原型包总量超过上限 512 KB")
+        rel = f"{rel_dir}/{path}"
+        workspace_fs.resolve_in_root(_proto_root(ctx), rel)  # 越界/分隔符在此拦截
+        plan.append((rel, content))
+
+    for rel, content in plan:  # 全部校验通过才落盘（不留半包）
+        workspace_fs.write_file_atomic(_proto_root(ctx), rel, content)
+
+    log_activity(ctx, "workspace.prototype_generated", {"dir": rel_dir, "files": len(plan)})
+    reply = (
+        f"原型已生成并写入工作区 {rel_dir}/（{len(plan)} 个文件）——右侧「预览」页签即时渲染，"
+        "继续描述要改的地方（例如「按钮改成蓝色」）即可迭代；满意后在工作台「上传到远程」归档。"
+    )
+    return reply, {
+        "kind": "prototype",
+        "dir": rel_dir,
+        "previewPath": f"{rel_dir}/index.html",
+        "files": [rel for rel, _ in plan],
+    }
+
+
+def _proto_root(ctx: TenantContext):
+    return workspace_fs.workspace_root(str(ctx.tenant["id"]), str(ctx.user["id"]))
 
 QUESTION_HINTS = (
     "怎么", "如何", "是什么", "为什么", "能否", "是否可以", "介绍", "说明",
@@ -821,6 +898,9 @@ def handle_chat(
                 log_activity(ctx, "meeting.extracted", {"meetingId": str(meeting["id"]), "count": len(created)}, "agent", agent["name"])
                 result = {"kind": "requirements", "items": created}
                 reply = f"已从会议「{meeting['title']}」提取并保存 {len(created)} 条需求，可在「需求管理」继续设计或全流程执行。"
+
+        elif intent == "prototype":
+            reply, result = _handle_prototype(ctx, message, agent)
 
         elif intent == "design":
             req = _context_requirement(ctx, message, context)

@@ -340,6 +340,27 @@ def generate_code(
     raise RuntimeError("代码生成失败：Agent 未返回有效的制品对象")
 
 
+def generate_prototype_page(
+    description: str, provider: str | None = None, model: str | None = None,
+) -> dict:
+    """生成本地工作台可实时预览的零依赖单页原型包（代码即原型）。
+
+    约束写进 prompt：无构建链、无 CDN/外链/fetch（预览沙箱零网络），
+    同一份代码自适应桌面与 390px 手机视口。"""
+    system = _prompt(
+        "prototype",
+        "输出单个 JSON 对象 {files:[{path,content}]}，是一个可直接在浏览器运行的单页原型包："
+        "必须包含 index.html（唯一入口）与若干相对路径 ES module；"
+        "零依赖——禁止引用任何 CDN、外链 script/link、fetch/XHR；"
+        "同一份代码需自适应桌面宽屏与 390px 手机视口（用 matchMedia/容器查询）；"
+        "假数据直接写在模块内；文件数 ≤ 40、单文件 ≤ 256 KB、总量 ≤ 512 KB。",
+    )
+    result = _run_json(system, f"原型需求：{description}", provider, model)
+    if isinstance(result, dict) and isinstance(result.get("files"), list) and result["files"]:
+        return result
+    raise RuntimeError("原型生成失败：Agent 未返回有效的文件包")
+
+
 def generate_test_cases(
     title: str, description: str, acceptance_criteria: list, provider: str | None = None,
     model: str | None = None,

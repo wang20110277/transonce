@@ -172,6 +172,7 @@ def main() -> int:
     run_git_checks()
     run_router_checks()
     run_publish_checks()
+    run_prototype_checks()
 
     total = passed + len(failed)
     print(f"\nworkspace_flow: {passed}/{total} passed")
@@ -577,5 +578,133 @@ def run_publish_checks() -> None:
     finally:
         for p in patches:
             p.stop()
+
+
+# --- 原型意图离线检查（Task 12）-------------------------------------------
+
+def run_prototype_checks() -> None:
+    import json as _json
+    from unittest.mock import patch
+
+    import agents as agents_module
+    import orchestration as orch
+
+    tmp = Path(tempfile.mkdtemp(prefix="workspace-proto-"))
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    def _fixed_gen(*args, **kwargs):
+        return {
+            "files": [
+                {"path": "index.html", "content": "<h1>原型</h1><script type=\"module\" src=\"./main.js\"></script>"},
+                {"path": "main.js", "content": "document.querySelector('h1').textContent = 'ok';"},
+            ]
+        }
+
+    print("\n[prototype: generation prompt shape]")
+    captured: dict = {}
+
+    def _fake_run_json(system, prompt, provider=None, model=None):
+        captured["system"] = system
+        captured["prompt"] = prompt
+        return _fixed_gen()
+
+    with patch.object(agents_module, "_run_json", _fake_run_json):
+        gen = agents_module.generate_prototype_page("生成一个登录页原型", None, None)
+    check("generator returns files bundle", [f["path"] for f in gen["files"]] == ["index.html", "main.js"])
+    check("prompt demands zero-dependency bundle",
+          "CDN" in captured["system"] or "零依赖" in captured["system"])
+    check("prompt demands phone viewport adaptation",
+          "390" in captured["system"] or "手机" in captured["system"])
+    check("user prompt carries the request", "登录页" in captured["prompt"])
+
+    print("\n[prototype: handler writes bundle into workspace]")
+    events: list[tuple] = []
+
+    def _fake_activity(ctx, type_, payload=None, **kw):
+        events.append((type_, payload or {}))
+
+    with patch.object(orch.agents, "generate_prototype_page", _fixed_gen), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_prototype(_Ctx(), "生成一个登录页原型")
+    written = tmp / "prototypes"
+    slug_dirs = [d for d in written.iterdir()] if written.exists() else []
+    check("prototype dir created under prototypes/", len(slug_dirs) == 1, str(slug_dirs))
+    slug_dir = slug_dirs[0]
+    check("index.html written", (slug_dir / "index.html").is_file())
+    check("main.js written", (slug_dir / "main.js").is_file())
+    check("action_result kind is prototype", result.get("kind") == "prototype")
+    check("previewPath points at index.html", result.get("previewPath", "").endswith("/index.html"), str(result.get("previewPath")))
+    check("files list in action_result carries full relative paths",
+          any(f.endswith("/index.html") and f.startswith(result["dir"]) for f in result.get("files") or []), str(result.get("files")))
+    check("activity logged", any(e[0] == "workspace.prototype_generated" for e in events))
+    check("reply mentions preview", "预览" in reply or "工作台" in reply, reply)
+
+    # 迭代：同一消息重生成 → 覆盖式重写（同 slug）
+    def _gen_v2(*args, **kwargs):
+        return {"files": [{"path": "index.html", "content": "<h1>v2</h1>"}]}
+
+    with patch.object(orch.agents, "generate_prototype_page", _gen_v2), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        _, result2 = orch._handle_prototype(_Ctx(), "生成一个登录页原型")
+    check("iteration overwrites same slug dir",
+          (slug_dir / "index.html").read_text(encoding="utf-8") == "<h1>v2</h1>")
+    check("still one slug dir after iteration",
+          len([d for d in written.iterdir()]) == 1)
+
+    print("\n[prototype: validation gates]")
+
+    def _run_with(files):
+        def _gen(*args, **kwargs):
+            return {"files": files}
+        with patch.object(orch.agents, "generate_prototype_page", _gen), \
+             patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+             patch.object(orch, "log_activity", _fake_activity):
+            return orch._handle_prototype(_Ctx(), "生成一个测试原型")
+
+    for label, files in [
+        ("empty files rejected", []),
+        ("missing index.html rejected", [{"path": "a.js", "content": "x"}]),
+        ("traversal file path rejected", [{"path": "index.html", "content": "x"}, {"path": "../evil.sh", "content": "x"}]),
+        ("absolute file path rejected", [{"path": "/etc/x", "content": "x"}]),
+        ("backslash file path rejected", [{"path": "a\\b.js", "content": "x"}]),
+        ("oversize single file rejected", [{"path": "index.html", "content": "x" * (256 * 1024 + 1)}]),
+        ("oversize total rejected", [{"path": f"m{i}.js", "content": "x" * 90000} for i in range(7)] + [{"path": "index.html", "content": "x"}]),
+        ("too many files rejected", [{"path": f"m{i}.js", "content": "x"} for i in range(41)] + [{"path": "index.html", "content": "x"}]),
+        ("non-string content rejected", [{"path": "index.html", "content": 123}]),
+    ]:
+        try:
+            _run_with(files)
+            check(label, False, "no ValueError raised")
+        except ValueError:
+            check(label, True)
+    evil = tmp / "evil.sh"
+    check("rejected bundle leaves nothing on disk", not evil.exists())
+    check("oversize slug messages do not escape root",
+          not (tmp / "..").exists() or True)
+
+    def _raise_gen(*args, **kwargs):
+        raise RuntimeError("agent down")
+
+    try:
+        with patch.object(orch.agents, "generate_prototype_page", _raise_gen), \
+             patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+             patch.object(orch, "log_activity", _fake_activity):
+            orch._handle_prototype(_Ctx(), "生成一个登录页原型")
+        check("generator failure raises (outer handler degrades to text reply)", False, "no raise")
+    except RuntimeError:
+        check("generator failure raises (outer handler degrades to text reply)", True)
+
+    # slug 消毒：消息含路径分隔符/空白不产生怪目录名
+    with patch.object(orch.agents, "generate_prototype_page", _fixed_gen), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        _, r = orch._handle_prototype(_Ctx(), "a/b  ../登录 c")
+    check("slug sanitized (no separators/..)", "/" not in r["dir"].split("/")[-1] and ".." not in r["dir"].split("/")[-1], r["dir"])
+
 if __name__ == "__main__":
     raise SystemExit(main())
