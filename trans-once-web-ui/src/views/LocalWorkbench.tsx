@@ -6,6 +6,7 @@ import { useState } from "react";
 import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ChatPanel } from "../components/chat/ChatPanel";
+import { FileTree } from "../components/workbench/FileTree";
 import { NAV, type ViewId } from "../lib/nav";
 import { can, useSession } from "../lib/session";
 import { useChatSession } from "../lib/useChatSession";
@@ -23,6 +24,8 @@ export function LocalWorkbench({
   const session = useChatSession(tid);
   const { conversations, activeId, agent, newConversation, openConversation } = session;
   const [tab, setTab] = useState<"editor" | "preview">("editor");
+  const [activePath, setActivePath] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   if (!tenant || !user) return null;
 
@@ -139,9 +142,17 @@ export function LocalWorkbench({
           </div>
         </div>
         <div className="flex-1 min-h-0 flex">
-          {/* Task 10-14 填充：文件树子栏 + 编辑/预览内容 */}
+          <div className="w-[260px] shrink-0 border-r">
+            <FileTree
+              tid={tid ?? ""}
+              activePath={activePath}
+              onOpenFile={(p) => { setActivePath(p); setTab("editor"); }}
+              refreshKey={refreshKey}
+            />
+          </div>
+          {/* Task 11-14 填充：编辑器 / 预览 */}
           <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground">
-            工作区加载中…
+            {activePath ? "编辑器接入中…" : "在左侧选择文件打开"}
           </div>
         </div>
       </section>
