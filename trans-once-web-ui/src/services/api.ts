@@ -4,6 +4,7 @@ import type {
   PipelineRun, Project, Requirement, Role, System, Codebase, TenantDetail,
   TenantSummary, TestRun, AgentRun, ActivityEvent, GitlabConnection, GitRepo,
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
+  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus,
 } from "../types";
 
 const BASE = "/api";
@@ -306,6 +307,26 @@ export const api = {
       }, onProgress),
     // 触发浏览器下载（服务端 302 到预签名 URL）。
     download: (tid: string, aid: string) => download(`${T(tid)}/artifacts/${aid}/download`),
+  },
+
+  workspace: {
+    // 文件树懒加载：每次拉一层，path 为相对工作区根的目录路径。
+    tree: (tid: string, path = "") =>
+      get<{ path: string; entries: WorkbenchEntry[] }>(`${T(tid)}/workspace/tree?path=${encodeURIComponent(path)}`),
+    gitStatus: (tid: string) => get<WorkbenchGitStatus>(`${T(tid)}/workspace/git-status`),
+    file: (tid: string, path: string) =>
+      get<WorkbenchFile>(`${T(tid)}/workspace/file?path=${encodeURIComponent(path)}`),
+    saveFile: (tid: string, path: string, content: string) =>
+      put<{ path: string; size: number }>(`${T(tid)}/workspace/file`, { path, content }),
+    createEntry: (tid: string, parentPath: string, name: string, type: "file" | "dir") =>
+      post<{ ok: true }>(`${T(tid)}/workspace/entries`, { parentPath, name, type }),
+    renameEntry: (tid: string, path: string, newName: string) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/entries/rename`, { path, newName }),
+    removeEntry: (tid: string, path: string) =>
+      del<{ ok: true }>(`${T(tid)}/workspace/entries?path=${encodeURIComponent(path)}`),
+    // 本地成果上传远程制品仓（目录打包 zip / 单文件直传）。
+    publish: (tid: string, path: string, name?: string, requirementId?: string) =>
+      post<Artifact>(`${T(tid)}/workspace/publish`, { path, name, requirementId }),
   },
 
   pipelines: {

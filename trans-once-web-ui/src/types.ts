@@ -583,3 +583,24 @@ export type Dashboard = {
   requirementsByStatus: Record<string, number>;
   activity: ActivityEvent[];
 };
+
+// --- 本地工作台（workspace）---------------------------------------------
+
+export type WorkbenchEntry = {
+  name: string;
+  type: "file" | "dir";
+  size: number;
+  modified: string;
+};
+
+export type WorkbenchGitStatus = {
+  branch: string | null;
+  entries: Record<string, "staged" | "modified" | "untracked">;
+};
+
+export type WorkbenchFile = {
+  path: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+};
