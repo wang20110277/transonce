@@ -157,6 +157,7 @@ def run_agent_text(
     agentic: bool | None = None,
     json_only: bool = True,
     model: str | None = None,
+    cwd: str | None = None,
 ) -> str:
     p = get_provider(provider)
     mode = _resolve_agentic(agentic)
@@ -164,17 +165,26 @@ def run_agent_text(
     combined = f"{header}\n\n===\n\n{user_prompt}"
     if len(combined) > AGENT_MAX_PROMPT_CHARS:
         combined = combined[:AGENT_MAX_PROMPT_CHARS] + "\n\n[内容过长，已截断]"
-    if mode:
+    # 显式 cwd（对话工作目录）优先：本地工作台里用户选的目录就是 Agent
+    # 的执行根——ls/git 等命令直接落在用户项目里，与右栏文件树一致。
+    explicit_cwd = (cwd or "").strip()
+    if mode and not explicit_cwd:
         # Multica-style autonomous run: private workspace, contract file,
         # tool access, longer budget.
-        cwd = _new_run_workdir()
-        _write_contract(cwd, system_prompt)
+        run_dir = _new_run_workdir()
+        _write_contract(run_dir, system_prompt)
+        timeout_ms = AGENT_AGENTIC_TIMEOUT_MS
+        disallowed = AGENT_AGENTIC_DISALLOWED_TOOLS
+    elif mode:
+        run_dir = explicit_cwd  # agentic + 对话目录：直接在用户项目里跑
+        _write_contract(run_dir, system_prompt)
         timeout_ms = AGENT_AGENTIC_TIMEOUT_MS
         disallowed = AGENT_AGENTIC_DISALLOWED_TOOLS
     else:
-        cwd = _agent_workdir()
+        run_dir = explicit_cwd or _agent_workdir()
         timeout_ms = AGENT_TIMEOUT_MS
         disallowed = AGENT_CLI_DISALLOWED_TOOLS
+    cwd = run_dir
     if p == "transcode":
         # ACP protocol run (see acp_agent.py). Agentic mode: the run has a
         # private workspace and a contract file — transcode loads AGENTS.md
@@ -431,17 +441,19 @@ def generate_deployment_plan(title: str, description: str, provider: str | None 
 
 def chat_reply(
     message: str, agent: dict | None = None, history: list[dict] | None = None,
-    provider: str | None = None,
+    provider: str | None = None, cwd: str | None = None,
 ) -> str:
     agent = agent or {}
     p = get_provider(provider or agent.get("provider"))
     system = agent.get("system_prompt") or ROLE_PROMPTS["assistant"]
     hist = "\n".join(f"{m['role']}: {m['content']}" for m in (history or [])[-8:])
+    # cwd = 对话工作目录（本地工作台选的目录）：Agent 在用户项目里执行。
     text = run_agent_text(
         system + "\n请用简洁中文回答，必要时给出可执行的下一步。",
         f"对话历史：\n{hist}\n\n用户：{message}",
         p,
         json_only=False,
         model=agent.get("model") or None,
+        cwd=cwd,
     )
     return text.strip()[:4000]

@@ -1100,7 +1100,7 @@ def handle_chat(
                 (conversation["id"],),
             )
             with acp_agent.cancel_scope(f"chat:{conversation['id']}"):
-                reply = agents.chat_reply(message, agent, list(reversed(history)))
+                reply = agents.chat_reply(message, agent, list(reversed(history)), cwd=str(context.get("workdir") or "") or None)
             result = {"kind": "chat"}
     except HTTPException:
         raise
