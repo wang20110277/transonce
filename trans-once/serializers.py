@@ -112,7 +112,11 @@ def conversation(r: dict) -> dict:
         "tenantId": _s(r["tenant_id"]),
         "userId": _s(r["user_id"]),
         "agentId": _s(r["agent_id"]),
+        "projectId": _s(r.get("project_id")),
         "title": r["title"],
+        # context 含 workdir（对话工作目录）等轻量客户端状态；pendingAction
+        # 等确认流字段也在其中，由前端按需读取，不拆散结构。
+        "context": r.get("context") or {},
         "createdAt": _iso(r.get("created_at")),
         "updatedAt": _iso(r.get("updated_at")),
     }

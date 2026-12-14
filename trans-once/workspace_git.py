@@ -1,8 +1,9 @@
-"""研发工作台 git 只读状态——porcelain v2 (-z) 解析，供文件树着色。
+"""研发工作台 git 状态与操作——porcelain v2 (-z) 解析 + 手动暂存/提交/推送。
 
-命令一律 argv 列表字面拼接（-C <root>，无 shell 插值）。任何失败
-（非仓库 / 无 git / 超时）都降级为空状态，绝不抛错——着色是增强，
-不是文件功能的前置条件。
+命令一律 argv 列表字面拼接（-C <root>，无 shell 插值）。状态读取失败
+（非仓库 / 无 git / 超时）降级为空状态，绝不抛错；**写操作**（stage/
+commit/push）失败抛 ValueError（含 git 原始 stderr 摘要），由路由层
+转 400——用户需要知道失败原因（凭证 / 无远端 / 冲突）。
 """
 from __future__ import annotations
 
@@ -11,17 +12,23 @@ from pathlib import Path
 
 # 检测命令硬超时：git 卡死（大仓库 / 挂载抖动）不能拖垮请求。
 GIT_TIMEOUT_SECONDS = 5
+# 写操作超时：commit 通常瞬间，push 走网络需要更长时间。
+GIT_WRITE_TIMEOUT_SECONDS = 120
+
+
+def _run(root: Path, args: list[str], timeout: int = GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+    return subprocess.run(  # noqa: S603 — argv 字面列表拼接，无 shell 插值
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
 
 
 def git_status(root: Path) -> dict:
     """返回 {branch: str|None, entries: {相对路径: "staged"|"modified"|"untracked"}}。"""
     try:
-        proc = subprocess.run(  # noqa: S603 — argv 字面列表，无插值
-            ["git", "-C", str(root), "status", "--porcelain=v2", "-z", "--branch"],
-            capture_output=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
+        proc = _run(root, ["status", "--porcelain=v2", "-z", "--branch"])
     except Exception:  # noqa: BLE001 — 无 git / 超时：降级为空状态
         return {"branch": None, "entries": {}}
     if proc.returncode != 0:
@@ -73,3 +80,279 @@ def _classify(result: dict, xy: bytes, raw_path: bytes) -> None:
         result["entries"][path] = "staged"
     elif xy[1:2] != b".":
         result["entries"][path] = "modified"
+
+
+def remote_url(root: Path) -> str | None:
+    """origin 远端地址；无远端返回 None（推送按钮据此提示先配置 remote）。"""
+    try:
+        proc = _run(root, ["remote", "get-url", "origin"])
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", errors="replace").strip() or None
+
+
+def log(root: Path, limit: int = 50) -> list[dict]:
+    """提交历史（GitPanel「历史」区）：hash/短hash/作者/时间/说明。
+
+    非仓库/无提交 → 空列表（前端显示「暂无历史」），绝不抛错。"""
+    if not (root / ".git").exists():
+        return []
+    # \x1f 字段分隔（值内含空格不炸）；%at = Unix 秒。
+    fmt = "%H%x1f%h%x1f%an%x1f%at%x1f%s"
+    try:
+        proc = _run(root, ["log", f"--pretty=format:{fmt}", f"-n", str(limit)], timeout=10)
+    except Exception:  # noqa: BLE001
+        return []
+    if proc.returncode != 0:
+        return []
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    commits = []
+    for line in out.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) != 5:
+            continue
+        sha, short, author, ts, subject = parts
+        commits.append({
+            "hash": sha,
+            "short": short,
+            "author": author,
+            "timestamp": int(ts) if ts.isdigit() else 0,
+            "subject": subject,
+        })
+    return commits
+
+
+def show_commit(root: Path, sha: str) -> dict:
+    """单个提交的变更文件列表（GitPanel 历史条目点击展开）。
+
+    返回 {files: [{status: A|M|D|R, path, oldPath?}]}；sha 非法/仓库无此
+    提交抛 ValueError（转 400）。R 记录的原路径在 rename-from 段解析。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    sha = _validate_sha(sha)
+    try:
+        proc = _run(root, ["show", "--name-status", "--pretty=format:", "-z", sha], timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git show 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+    files = []
+    tokens = proc.stdout.decode("utf-8", errors="replace").split("\x00")
+    i = 0
+    while i < len(tokens):
+        token = tokens[i].strip()
+        i += 1
+        if not token:
+            continue
+        if token.startswith("R"):
+            # -z 模式：R100 \0 old \0 new —— 状态后跟两个独立 token。
+            old_path = tokens[i].strip() if i < len(tokens) else ""
+            new_path = tokens[i + 1].strip() if i + 1 < len(tokens) else ""
+            i += 2
+            if new_path:
+                files.append({"status": "R", "oldPath": old_path, "path": new_path})
+        elif token[:1] in ("A", "M", "D", "C"):
+            status = token[0]
+            # 普通：M\0path（两 token）；偶发 M\tpath（单 token）。
+            if "\t" in token:
+                files.append({"status": status, "path": token.split("\t", 1)[1]})
+            else:
+                path = tokens[i].strip() if i < len(tokens) else ""
+                i += 1
+                if path:
+                    files.append({"status": status, "path": path})
+    return {"files": files}
+
+
+def stage(root: Path, paths: list[str]) -> None:
+    """暂存指定文件（git add --）；paths 为空 = 全部（git add -A）。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库，请先初始化")
+    args = ["add", "--"] + paths if paths else ["add", "-A"]
+    try:
+        proc = _run(root, args)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git add 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+
+
+def unstage(root: Path, paths: list[str]) -> None:
+    """取消暂存（git reset HEAD --）；保持工作区内容不变。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库，请先初始化")
+    args = ["reset", "HEAD", "--"] + paths if paths else ["reset", "HEAD"]
+    try:
+        proc = _run(root, args)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git reset 失败：{exc}") from exc
+    if proc.returncode != 0:
+        # 首提交前没有 HEAD，reset 退化为 rm --cached（仅清索引不动文件）。
+        proc = _run(root, ["rm", "--cached", "-r", "--", *paths] if paths else ["rm", "--cached", "-r", "."])
+        if proc.returncode != 0:
+            raise ValueError(_stderr_hint(proc))
+
+
+def commit(root: Path, message: str) -> str:
+    """提交暂存区（-m，message 必填非空）；返回提交摘要。"""
+    message = (message or "").strip()
+    if not message:
+        raise ValueError("请输入提交说明")
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库，请先初始化")
+    try:
+        proc = _run(root, ["commit", "-m", message])
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git commit 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    first = out.splitlines()[0] if out else ""
+    return first[:120] or "已提交"
+
+
+def push(root: Path) -> str:
+    """推送当前分支到 origin（首次自动 -u 建立跟踪）；返回结果摘要。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库，请先初始化")
+    if remote_url(root) is None:
+        raise ValueError("未配置 origin 远端，请先在终端执行 git remote add origin <url>")
+    branch = git_status(root).get("branch")
+    if not branch or branch == "(detached)":
+        raise ValueError("当前处于分离 HEAD 状态，无法推送")
+    try:
+        proc = _run(root, ["push", "-u", "origin", branch], timeout=GIT_WRITE_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git push 失败（超时或网络不可达）：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+    out = (proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip()
+    # push 的进度信息在 stderr；取前几行做摘要。
+    return "\n".join(out.splitlines()[:6])[:300] or "已推送"
+
+
+def _stderr_hint(proc: subprocess.CompletedProcess) -> str:
+    err = proc.stderr.decode("utf-8", errors="replace").strip()
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    detail = err or out or "未知错误"
+    return detail[:200]
+
+
+def _validate_sha(sha: str) -> str:
+    """sha 形态校验（hex 4-40 位）——拼 argv 虽无注入面，仍挡脏输入。"""
+    sha = (sha or "").strip()
+    if not sha or len(sha) > 40 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+        raise ValueError("非法的提交标识")
+    return sha
+
+
+def commit_diff(root: Path, sha: str, path: str) -> dict:
+    """单个提交中某文件的 unified diff（历史展开区点击文件）。
+
+    diff-tree -p --root 兼容首提交；路径经 resolve_in_root 同款段校验
+    （拒绝 .. / 绝对路径 / 反斜杠）。返回 {diff: str}；二进制文件返回
+    提示文本。空 diff（路径不在该提交内）也返回空串由前端提示。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    sha = _validate_sha(sha)
+    # 路径段校验（与 workspace_fs.resolve_in_root 一致的规则，但不锚定
+    # 磁盘——diff 针对的是提交对象，文件可能已不在工作区）。
+    rel = (path or "").strip()
+    if not rel or "\\" in rel or rel.startswith("/"):
+        raise ValueError("非法的文件路径")
+    for seg in rel.split("/"):
+        if seg in ("", ".", ".."):
+            raise ValueError("非法的文件路径")
+    try:
+        proc = _run(
+            root,
+            ["diff-tree", "-p", "--root", "--no-color", sha, "--", rel],
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git diff 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+    out = proc.stdout.decode("utf-8", errors="replace")
+    # diff-tree 首行是提交 sha（噪声）——从 diff --git 起保留。
+    lines = out.splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith("diff --git")), 0)
+    return {"diff": "\n".join(lines[start:]).strip()}
+
+
+def range_diff(root: Path, sha_a: str, sha_b: str, path: str | None = None) -> dict:
+    """任意两个提交之间的 unified diff（GitPanel 历史勾选 A/B 比较）。
+
+    git diff-tree -p --root A B [-- path]：A 为基准（旧），B 为目标（新）；
+    path 非空 = 文件级比较（GitPanel 文件历史里两两比较）。
+    返回 {diff: str, a, b}；同一提交/无差异返回空 diff。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    sha_a = _validate_sha(sha_a)
+    sha_b = _validate_sha(sha_b)
+    argv = ["diff-tree", "-p", "--root", "--no-color", sha_a, sha_b]
+    if path:
+        rel = path.strip()
+        if not rel or "\\" in rel or rel.startswith("/"):
+            raise ValueError("非法的文件路径")
+        for seg in rel.split("/"):
+            if seg in ("", ".", ".."):
+                raise ValueError("非法的文件路径")
+        argv += ["--", rel]
+    try:
+        proc = _run(
+            root,
+            argv,
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git diff 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+    out = proc.stdout.decode("utf-8", errors="replace")
+    lines = out.splitlines()
+    # diff-tree 双提交形态无首行 sha 噪声，但防御性保留截取逻辑。
+    start = next((i for i, l in enumerate(lines) if l.startswith("diff --git")), 0)
+    return {"diff": "\n".join(lines[start:]).strip(), "a": sha_a, "b": sha_b}
+
+
+def file_log(root: Path, path: str, limit: int = 50) -> list[dict]:
+    """单个文件的提交历史（GitPanel 文件级视图）：--follow 跟踪改名。
+
+    返回同 log() 的条目结构；路径校验同 commit_diff。非仓库/无历史 → 空列表。"""
+    if not (root / ".git").exists():
+        return []
+    rel = (path or "").strip()
+    if not rel or "\\" in rel or rel.startswith("/"):
+        raise ValueError("非法的文件路径")
+    for seg in rel.split("/"):
+        if seg in ("", ".", ".."):
+            raise ValueError("非法的文件路径")
+    fmt = "%H%x1f%h%x1f%an%x1f%at%x1f%s"
+    try:
+        proc = _run(
+            root,
+            ["log", "--follow", f"--pretty=format:{fmt}", f"-n", str(limit), "--", rel],
+            timeout=10,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if proc.returncode != 0:
+        return []
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    commits = []
+    for line in out.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) != 5:
+            continue
+        sha, short, author, ts, subject = parts
+        commits.append({
+            "hash": sha,
+            "short": short,
+            "author": author,
+            "timestamp": int(ts) if ts.isdigit() else 0,
+            "subject": subject,
+        })
+    return commits

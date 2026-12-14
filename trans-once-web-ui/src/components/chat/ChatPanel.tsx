@@ -161,7 +161,6 @@ export function ChatPanel({
             </Button>
           )}
         </div>
-        <p className="text-[9px] text-muted-foreground mt-1.5 text-center">Agent 不能读取环境明文密码；生产发布仍由人工授权。</p>
       </div>
     </div>
   );

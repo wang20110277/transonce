@@ -431,16 +431,17 @@ def run_router_checks() -> None:
         print("\n[router: tenancy and permission gates]")
         resp = client.get(f"/api/tenants/{OTHER_TENANT}/workspace/tree?path=", headers=hdr)
         check("cross-tenant access 404", resp.status_code == 404, str(resp.status_code))
+        # 本地工作台面向登录成员开放：不再按 workspace.read/write 权限点拦截
+        #（工作区按「租户×用户」物理隔离，写/发布照常审计），零权限成员可用。
         ctx_permissions.clear()
-        ctx_permissions.add("workspace.read")
         resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
-        check("read-only member can list tree", resp.status_code == 200, str(resp.status_code))
+        check("no permission member can list tree", resp.status_code == 200, str(resp.status_code))
         resp = client.put(f"/api/tenants/{TENANT}/workspace/file",
                           json={"path": "nope.txt", "content": "x"}, headers=hdr)
-        check("read-only member cannot write (403)", resp.status_code == 403, str(resp.status_code))
-        ctx_permissions.clear()
+        check("no permission member can write (open workspace)", resp.status_code == 200, str(resp.status_code))
         resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
-        check("no permission member blocked (403)", resp.status_code == 403, str(resp.status_code))
+        check("write visible in tree", resp.status_code == 200 and
+              any(e["name"] == "nope.txt" for e in resp.json()["entries"]), str(resp.status_code))
     finally:
         for p in patches:
             p.stop()

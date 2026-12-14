@@ -5,7 +5,7 @@ import { FileCode2, Save, X, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
 
-export function Editor({ tid, path, onClose }: { tid: string; path: string | null; onClose: () => void }) {
+export function Editor({ tid, path, onClose, root }: { tid: string; path: string | null; onClose: () => void; root?: string }) {
   const [content, setContent] = useState("");
   const [original, setOriginal] = useState("");
   const [truncated, setTruncated] = useState(false);
@@ -17,7 +17,7 @@ export function Editor({ tid, path, onClose }: { tid: string; path: string | nul
     if (!path) return;
     setLoading(true);
     setError(null);
-    api.workspace.file(tid, path)
+    api.workspace.file(tid, path, root)
       .then((f) => {
         setContent(f.content);
         setOriginal(f.content);
@@ -25,7 +25,7 @@ export function Editor({ tid, path, onClose }: { tid: string; path: string | nul
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [tid, path]);
+  }, [tid, path, root]);
 
   const dirty = content !== original;
 
@@ -34,7 +34,7 @@ export function Editor({ tid, path, onClose }: { tid: string; path: string | nul
     setSaving(true);
     setError(null);
     try {
-      await api.workspace.saveFile(tid, path, content);
+      await api.workspace.saveFile(tid, path, content, root);
       setOriginal(content);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

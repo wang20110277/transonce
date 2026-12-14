@@ -362,6 +362,45 @@ def generate_prototype_page(
     raise RuntimeError("原型生成失败：Agent 未返回有效的文件包")
 
 
+def generate_doc_file(
+    instruction: str, file_name: str, provider: str | None = None, model: str | None = None,
+) -> str:
+    """按用户指令生成单个文档文件的内容（本地工作台 writefile 意图）。
+
+    与原型包不同：这是通用文档/笔记/代码片段生成——用户说「生成一首诗保存
+    为 poem.md」时真实落盘，而不是聊天式回复「已完成」（旧版只说不做）。
+    返回纯文本内容，由 orchestration 写入对话工作目录。"""
+    system = _prompt(
+        "assistant",
+        "用户要求生成一个文件并保存。只输出该文件的完整内容本身——"
+        "不要任何解释、前言、markdown 代码围栏或 JSON 包装。"
+        "内容需完整可直接保存（单文件 ≤ 256 KB）。",
+    )
+    text = run_agent_text(
+        system,
+        f"目标文件：{file_name}\n用户指令：{instruction}",
+        get_provider(provider),
+        json_only=False,
+        model=model,
+    )
+    content = (text or "").strip()
+    # 容错：Agent 若仍裹了 ``` 围栏，剥掉外层。
+    if content.startswith("```"):
+        lines = content.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```"):
+            content = "\n".join(lines[1:] if not lines[-1].strip().startswith("```") else lines[1:-1])
+    if not content:
+        raise RuntimeError("文件生成失败：Agent 未返回内容")
+    # CLI 连接/额度错误特征（⟳ 重试 / 402 / ⚠ 模型连接失败）不能当成文件
+    # 内容落盘——识别后转为明确错误，由对话层降级为可重试的文本回复。
+    error_markers = ("模型连接失败", "Insufficient Balance", "连接中断,自动重试", "API Error", "rate limit")
+    if any(marker in content for marker in error_markers) and len(content) < 600:
+        raise RuntimeError(f"模型调用失败（{content[:80]}…），请稍后重试或检查 Agent 服务额度")
+    if len(content.encode("utf-8")) > 256 * 1024:
+        raise ValueError("生成内容超过单文件上限 256 KB")
+    return content
+
+
 def generate_test_cases(
     title: str, description: str, acceptance_criteria: list, provider: str | None = None,
     model: str | None = None,

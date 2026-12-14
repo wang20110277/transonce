@@ -7,6 +7,10 @@
 - 原子写（temp sibling + os.replace，失败清理残片）；
 - 目录列表 / 截断读 / 条目新建/改名/删除（新建与改名单段名校验）。
 
+纯本地定位（对话级工作目录）：workdir 是本机绝对路径，须落在
+WORKSPACE_LOCAL_ROOTS 白名单（默认用户主目录）内；沙箱工作区
+（tenants/{tid}/{uid}）继续保留用于远程/无 workdir 场景。
+
 ValueError 是本模块对"非法输入"的唯一出口，由路由层转 400。
 """
 from __future__ import annotations
@@ -26,13 +30,40 @@ READ_MAX_BYTES = 256 * 1024
 WRITE_MAX_BYTES = 10 * 1024 * 1024
 
 
+def local_roots() -> list[Path]:
+    """本地工作台允许访问的根目录（白名单）。
+
+    WORKSPACE_LOCAL_ROOTS 逗号分隔绝对路径；默认用户主目录。
+    服务器部署时设为空列表可彻底关闭本地目录能力。"""
+    raw = os.getenv("WORKSPACE_LOCAL_ROOTS")
+    if raw is None or raw.strip() == "":
+        return [Path.home()]
+    return [Path(p.strip()).expanduser() for p in raw.split(",") if p.strip()]
+
+
+def resolve_local_workdir(workdir: str | None) -> Path | None:
+    """把对话工作目录（本机绝对路径）锚定到白名单内。
+
+    返回锚定后的 Path；不在白名单内 / 不存在 / 非目录 → ValueError。"""
+    if not workdir:
+        return None
+    if not os.path.isabs(workdir):
+        raise ValueError("工作目录必须是绝对路径")
+    real = Path(os.path.realpath(workdir))
+    if not real.exists() or not real.is_dir():
+        raise ValueError("工作目录不存在或不是目录")
+    for allowed in local_roots():
+        if real == allowed or real.is_relative_to(Path(os.path.realpath(allowed))):
+            return real
+    raise ValueError(f"工作目录不在允许范围内（{', '.join(str(r) for r in local_roots())}）")
+
+
 def workspace_root(tenant_id: str, user_id: str) -> Path:
-    """返回 (租户, 用户) 的工作区根，惰性创建并幂等初始化 git 仓库。
+    """返回 (租户, 用户) 的沙箱工作区根，惰性创建并幂等初始化 git 仓库。
 
     根 = {AGENT_WORKDIR 或 trans-once/data/workspaces}/tenants/{tid}/{uid}。
     git init 失败（无 git / 磁盘满）只静默跳过——文件功能不依赖 git，
-    着色端点对非仓库已有优雅降级。
-    """
+    着色端点对非仓库已有优雅降级。"""
     base = Path(config.AGENT_WORKDIR) if config.AGENT_WORKDIR else Path(__file__).resolve().parent / "data" / "workspaces"
     root = base / "tenants" / tenant_id / user_id
     root.mkdir(parents=True, exist_ok=True)
@@ -52,6 +83,26 @@ def _git_init_if_absent(root: Path) -> None:
         )
     except Exception:  # noqa: BLE001 — git 不可用时文件功能照常，仅失去状态着色
         pass
+
+
+def git_init(root: Path) -> bool:
+    """显式初始化 git 仓库（工作台「初始化 git」按钮）。
+
+    已是仓库 → False（幂等）；init 成功 → True；git 不可用/失败 → ValueError。"""
+    if (root / ".git").exists():
+        return False
+    try:
+        proc = subprocess.run(  # noqa: S603 — argv 字面列表拼接，无 shell 插值
+            ["git", "init", str(root)],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception as exc:  # noqa: BLE001 — git 不可用/超时
+        raise ValueError(f"git 初始化失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"git init 失败：{proc.stderr.decode(errors='replace')[:120]}")
+    return True
 
 
 def resolve_in_root(root: Path, rel_path: str) -> Path:
@@ -168,16 +219,45 @@ def create_entry(root: Path, parent: str, name: str, is_dir: bool) -> None:
 
 
 def rename_entry(root: Path, rel_path: str, new_name: str) -> None:
-    """条目改名（同目录单段名）；工作区根本身不可改名。"""
+    """条目改名（同目录单段名）；工作区根本身不可改名。
+
+    名字没变（原样确认）→ 幂等成功，不误报「目标名称已存在」。"""
     if rel_path == "":
         raise ValueError("工作区根不可改名")
     assert_single_segment(new_name)
     target = resolve_in_root(root, rel_path)
     if not target.exists():
         raise ValueError("条目不存在")
+    if target.name == new_name:
+        return  # 未改名：视作确认成功
     new_path = target.parent / new_name
     if new_path.exists():
         raise ValueError("目标名称已存在")
+    target.rename(new_path)
+
+
+def move_entry(root: Path, rel_path: str, dest_dir: str) -> None:
+    """移动条目到目标目录（文件树拖拽）。保持原名，仅换父目录。
+
+    校验：目标必须是目录；不能移动到自己内部（父目录移动进子目录会
+    造成树断裂）；目标下同名冲突拒绝；原地不动幂等成功。"""
+    if rel_path == "":
+        raise ValueError("工作区根不可移动")
+    target = resolve_in_root(root, rel_path)
+    if not target.exists():
+        raise ValueError("条目不存在")
+    dest = resolve_in_root(root, dest_dir)
+    if not dest.is_dir():
+        raise ValueError("目标不是目录")
+    new_path = dest / target.name
+    if new_path == target:
+        return  # 原地（含目标就是当前父目录）：幂等成功
+    # 防环/自移：目标目录在待移动目录内部或就是它本身 → 拒绝
+    #（a 移到 a 或 a/b 会造成树断裂/无效操作）。
+    if target.is_dir() and dest.is_relative_to(target):
+        raise ValueError("不能移动到自身内部")
+    if new_path.exists():
+        raise ValueError("目标目录下已存在同名条目")
     target.rename(new_path)
 
 

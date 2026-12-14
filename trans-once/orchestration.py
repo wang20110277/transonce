@@ -1,5 +1,6 @@
 """Agent orchestration: turns chat intents into real, persisted pipeline work."""
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -596,6 +597,9 @@ def autopilot(
 
 INTENTS = [
     ("autopilot", ("全流程", "全链路", "端到端", "一键", "autopilot", "全部跑", "自动化完成")),
+    # writefile 在 prototype 之前匹配：「生成…保存/写入 xxx.md」这类话是
+    # 本地工作台的文件写入动作（真实落盘），不是原型也不只是聊天。
+    ("writefile", ("保存为", "保存到", "保存", "写入", "新建文件", "存为", "writefile", "保存文件")),
     # prototype 在 design 之前匹配：消息里出现「原型」默认走本地工作台实时预览生成，
     # 说到「架构」才落需求设计链路（两条链路共享「原型」一词，按优先级区分）。
     ("prototype", ("原型", "界面原型", "页面设计", "原型页", "prototype page")),
@@ -628,12 +632,77 @@ def _prototype_slug(message: str) -> str:
     return slug[:16] or "prototype"
 
 
-def _handle_prototype(ctx: TenantContext, message: str, agent: dict | None = None) -> tuple[str, dict]:
+# writefile 意图允许的扩展名（内容是 Agent 生成的文本；白名单防路径滥用）。
+_WRITEFILE_EXTS = {
+    ".md", ".txt", ".markdown", ".rst", ".csv", ".json", ".yaml", ".yml",
+    ".html", ".css", ".js", ".ts", ".tsx", ".jsx", ".py", ".sh", ".sql",
+    ".xml", ".ini", ".toml", ".conf", ".log", ".env.example", ".gitignore",
+}
+
+
+def _writefile_name(message: str) -> str:
+    """从消息中提取目标文件名；找不到时按意图生成默认名。
+
+    支持「保存为 poem.md / 写入 xxx.txt / 新建文件 test.md」等说法；
+    只取单段名（禁止路径分隔符，防写入任意子路径）。"""
+    import re
+
+    m = re.search(
+        r"(?:保存为|保存到|保存文件|存为|写入|新建文件|保存)\s*[`「『\"']?"
+        r"([\w.\-\u4e00-\u9fff]+\.[A-Za-z0-9]{1,8})"
+        r"[`」』\"']?",
+        message,
+    )
+    if m:
+        return m.group(1)
+    # 兜底：消息里裸出现的文件名（如「生成 poem.md」）。
+    m = re.search(r"\b([\w\-]{1,64}\.[A-Za-z0-9]{1,8})\b", message)
+    if m:
+        return m.group(1)
+    return "note.md"
+
+
+def _handle_writefile(
+    ctx: TenantContext, message: str, agent: dict | None = None, workdir: str = ""
+) -> tuple[str, dict]:
+    """writefile 意图：Agent 生成单个文档内容并真实写入对话工作目录。
+
+    旧版这些指令落到 chat 分支，Agent 只会「说」已保存而不写文件（幻觉）；
+    现在走真实落盘：内容经 workspace_fs 原子写，返回 kind=file 动作结果
+    让前端右栏工作台即时刷新。校验不过抛 ValueError，由外层降级为文本。"""
+    name = _writefile_name(message)
+    ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext not in _WRITEFILE_EXTS:
+        raise ValueError(f"不支持的文件类型 {ext}，可用：{', '.join(sorted(_WRITEFILE_EXTS))[:120]}")
+
+    content = agents.generate_doc_file(
+        message, name, (agent or {}).get("provider"), (agent or {}).get("model") or None,
+    )
+
+    root = _proto_root(ctx, workdir)
+    workspace_fs.resolve_in_root(root, name)  # 消毒校验（越界/非法段在此拦截）
+    workspace_fs.write_file_atomic(root, name, content)
+
+    log_activity(ctx, "workspace.file_generated", {"file": name, "size": len(content.encode("utf-8"))})
+    reply = f"已生成 `{name}` 并写入当前工作目录（{len(content)} 字符）——右侧工作台立即可见。"
+    return reply, {
+        "kind": "file",
+        "file": name,
+        "path": name,
+        "sizeBytes": len(content.encode("utf-8")),
+    }
+
+
+def _handle_prototype(
+    ctx: TenantContext, message: str, agent: dict | None = None, workdir: str = ""
+) -> tuple[str, dict]:
     """原型意图：Agent 生成零依赖单页包，经三重校验后落工作区 prototypes/<slug>/。
 
-    工作区有 git 可回退，迭代免确认（Stitch 式手感）；「确认」发生在
-    上传远程制品仓那一步（workspace.publish）。任何校验不过抛 ValueError，
-    由 handle_chat 外层 except 降级为文本回复——坏包永不阻塞对话。
+    对话带工作目录（context.workdir）时原型落在该目录下，右栏工作台切到
+    同一目录即可直接预览/编辑产物。工作区有 git 可回退，迭代免确认
+    （Stitch 式手感）；「确认」发生在上传远程制品仓那一步
+    （workspace.publish）。任何校验不过抛 ValueError，由 handle_chat
+    外层 except 降级为文本回复——坏包永不阻塞对话。
     """
     bundle = agents.generate_prototype_page(
         message, (agent or {}).get("provider"), (agent or {}).get("model") or None,
@@ -664,11 +733,11 @@ def _handle_prototype(ctx: TenantContext, message: str, agent: dict | None = Non
         if total > PROTOTYPE_MAX_TOTAL_BYTES:
             raise ValueError("原型包总量超过上限 512 KB")
         rel = f"{rel_dir}/{path}"
-        workspace_fs.resolve_in_root(_proto_root(ctx), rel)  # 越界/分隔符在此拦截
+        workspace_fs.resolve_in_root(_proto_root(ctx, workdir), rel)  # 越界/分隔符在此拦截
         plan.append((rel, content))
 
     for rel, content in plan:  # 全部校验通过才落盘（不留半包）
-        workspace_fs.write_file_atomic(_proto_root(ctx), rel, content)
+        workspace_fs.write_file_atomic(_proto_root(ctx, workdir), rel, content)
 
     log_activity(ctx, "workspace.prototype_generated", {"dir": rel_dir, "files": len(plan)})
     reply = (
@@ -683,8 +752,20 @@ def _handle_prototype(ctx: TenantContext, message: str, agent: dict | None = Non
     }
 
 
-def _proto_root(ctx: TenantContext):
-    return workspace_fs.workspace_root(str(ctx.tenant["id"]), str(ctx.user["id"]))
+def _proto_root(ctx: TenantContext, workdir: str = ""):
+    """原型落盘根：对话的工作目录（context.workdir）优先，否则沙箱工作区根。
+
+    workdir 为本机绝对路径 → 经 resolve_local_workdir 白名单锚定（本地
+    工作台纯本地定位）；为空 → 沙箱根。校验失败抛 ValueError，由
+    handle_chat 外层降级为文本回复。"""
+    if workdir and os.path.isabs(workdir):
+        resolved = workspace_fs.resolve_local_workdir(workdir)
+        if resolved is not None:
+            return resolved
+    root = workspace_fs.workspace_root(str(ctx.tenant["id"]), str(ctx.user["id"]))
+    if not workdir:
+        return root
+    return workspace_fs.resolve_in_root(root, workdir)
 
 QUESTION_HINTS = (
     "怎么", "如何", "是什么", "为什么", "能否", "是否可以", "介绍", "说明",
@@ -695,8 +776,9 @@ QUESTION_HINTS = (
 def classify(message: str) -> str:
     m = message.strip().lower()
     # A question is never an instruction: never deploy because someone asked
-    # "how does deployment work?".
-    if m.endswith(("?", "？")) or any(k in m for k in QUESTION_HINTS):
+    # "how does deployment work?". 疑问开头（怎么/如何/为什么）与句尾问号/吗
+    # 是强提问信号，无论后文是否带动作词都判 chat。
+    if m.endswith(("?", "？", "吗?", "吗？")) or m.startswith(("怎么", "如何", "为什么", "什么是", "介绍一下", "介绍下")):
         return "chat"
     for intent, keys in INTENTS:
         if any(k in m for k in keys):
@@ -899,8 +981,11 @@ def handle_chat(
                 result = {"kind": "requirements", "items": created}
                 reply = f"已从会议「{meeting['title']}」提取并保存 {len(created)} 条需求，可在「需求管理」继续设计或全流程执行。"
 
+        elif intent == "writefile":
+            reply, result = _handle_writefile(ctx, message, agent, str(context.get("workdir") or ""))
+
         elif intent == "prototype":
-            reply, result = _handle_prototype(ctx, message, agent)
+            reply, result = _handle_prototype(ctx, message, agent, str(context.get("workdir") or ""))
 
         elif intent == "design":
             req = _context_requirement(ctx, message, context)

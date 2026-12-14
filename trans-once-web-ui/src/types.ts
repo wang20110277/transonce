@@ -210,6 +210,8 @@ export type Conversation = {
   tenantId: string;
   userId: string;
   agentId: string;
+  /** 会话可选归属的项目（本地工作台「项目 → 对话」树）；NULL = 未分组。 */
+  projectId?: string | null;
   title: string;
   context?: Record<string, unknown>;
   createdAt: string;
@@ -596,6 +598,15 @@ export type WorkbenchEntry = {
 export type WorkbenchGitStatus = {
   branch: string | null;
   entries: Record<string, "staged" | "modified" | "untracked">;
+};
+
+/** git 提交历史条目（GitPanel「历史」区）。 */
+export type GitCommit = {
+  hash: string;
+  short: string;
+  author: string;
+  timestamp: number;
+  subject: string;
 };
 
 export type WorkbenchFile = {

@@ -1,9 +1,11 @@
 // 平台导航目录——远程 DevOps 外壳与本地工作台共用。
 // 权限过滤由调用方（App / LocalWorkbench）用 can(perm) 完成。
+// 注意：本地工作台（local）不在此目录——它是登录用户的顶级独立入口，
+// 不受菜单权限过滤（见 App.tsx 侧边栏顶部入口按钮）。
 import type { ElementType } from "react";
 import {
   LayoutDashboard, FolderKanban, CalendarClock, FileText, ListChecks, TestTube2,
-  Package, Workflow, Rocket, Server, Activity, Bell, BellRing, Bot, Users, Monitor, GitBranch,
+  Package, Workflow, Rocket, Server, Activity, Bell, BellRing, Bot, Users, GitBranch,
 } from "lucide-react";
 
 export type ViewId =
@@ -25,7 +27,6 @@ export const NAV: { group: string; items: { id: ViewId; label: string; icon: Ele
       { id: "meetings", label: "沟通管理", icon: CalendarClock, perm: "meetings" },
       { id: "requirements", label: "需求管理", icon: FileText, perm: "requirements" },
       { id: "development", label: "研发管理", icon: ListChecks, perm: "development" },
-      { id: "local", label: "本地工作台", icon: Monitor, perm: "workspace" },
       { id: "testing", label: "测试管理", icon: TestTube2, perm: "testing" },
     ],
   },

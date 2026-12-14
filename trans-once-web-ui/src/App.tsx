@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Rocket, Bot, Bell, LogOut,
-  Building2, ChevronDown, Menu, X, Moon, Sun, Sparkles, ArrowLeftRight, ShieldAlert, UserCog, KeyRound,
+  Building2, ChevronDown, Menu, X, Moon, Sun, Sparkles, ArrowLeftRight, ShieldAlert, UserCog, KeyRound, Monitor,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -46,6 +46,25 @@ export default function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [platformOpen, setPlatformOpen] = useState(false);
   const [dark, setDark] = useState(() => localStorage.getItem("transonce.theme") === "dark");
+  // 菜单分组折叠状态（仿 VSCode 侧栏 section）：持久化，默认全展开。
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("transonce.nav.collapsed") || "[]");
+      return new Set(Array.isArray(saved) ? saved : []);
+    } catch {
+      return new Set<string>();
+    }
+  });
+
+  const toggleGroup = (group: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(group)) next.delete(group);
+      else next.add(group);
+      localStorage.setItem("transonce.nav.collapsed", JSON.stringify([...next]));
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (status === "idle") void refreshSession();
@@ -67,7 +86,8 @@ export default function App() {
   }, [tenant]);
 
   useEffect(() => {
-    if (tenant && !loading && !allowed.has(view)) {
+    // local（本地工作台）是登录即可用的独立入口，不参与权限回退。
+    if (tenant && !loading && view !== "local" && !allowed.has(view)) {
       const first = NAV.flatMap((g) => g.items).find((i) => allowed.has(i.id));
       if (first) setView(first.id);
     }
@@ -96,7 +116,8 @@ export default function App() {
   if (!tenant) return <TeamSelect />;
 
   // 本地工作台是独立全屏形态：不渲染远程 DevOps 外壳（菜单/页头/页脚）。
-  if (view === "local" && allowed.has("local")) {
+  // 登录成员即可使用（与 Agent 对话同级的本地能力），不受菜单权限过滤。
+  if (view === "local") {
     return <LocalWorkbench onExit={() => setView("dashboard")} onNavigate={(v) => setView(v)} />;
   }
 
@@ -176,28 +197,56 @@ export default function App() {
           )}
         </div>
 
+        {/* 本地工作台：独立全屏形态的顶级入口，与菜单分组并列置顶。
+            登录成员即可使用，不受菜单权限过滤（本地文件操作在自身会话内）。 */}
+        <div className="px-3 pt-3 pb-1 shrink-0">
+          <button
+            onClick={() => { setView("local"); setMobileOpen(false); }}
+            className="w-full flex items-center gap-2.5 rounded-lg border bg-background px-2.5 py-2 hover:bg-muted/40 transition-colors"
+            title="进入本地工作台（全屏独立形态）"
+          >
+            <div className="w-7 h-7 rounded-md bg-emerald-600/10 text-emerald-600 flex items-center justify-center shrink-0">
+              <Monitor className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0 flex-1 text-left">
+              <p className="text-xs font-semibold">本地工作台</p>
+              <p className="text-[10px] text-muted-foreground truncate">本地文件 · Agent · 预览</p>
+            </div>
+          </button>
+        </div>
+
         <nav className="flex-1 overflow-auto px-3 py-3 space-y-4">
           {NAV.map((g) => {
             const items = g.items.filter((i) => allowed.has(i.id));
             if (!items.length) return null;
+            const collapsed = collapsedGroups.has(g.group);
             return (
               <div key={g.group}>
-                <p className="px-2 mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">{g.group}</p>
-                <div className="space-y-0.5">
-                  {items.map((item) => (
-                    <button
-                      key={item.id}
-                      onClick={() => { setView(item.id); setMobileOpen(false); }}
-                      className={`w-full flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${view === item.id ? "bg-primary text-primary-foreground shadow-sm" : "hover:bg-muted text-muted-foreground hover:text-foreground"}`}
-                    >
-                      <item.icon className="w-4 h-4 shrink-0" />
-                      <span className="flex-1 text-left">{item.label}</span>
-                      {item.id === "alerts" && openAlerts > 0 && (
-                        <span className="text-[10px] bg-rose-500 text-white rounded-full px-1.5 min-w-[18px] h-[18px] flex items-center justify-center">{openAlerts}</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+                <button
+                  onClick={() => toggleGroup(g.group)}
+                  className="w-full flex items-center gap-1 px-2 mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70 hover:text-muted-foreground transition-colors"
+                  title={collapsed ? "展开分组" : "收起分组"}
+                >
+                  <ChevronDown className={`w-3 h-3 shrink-0 transition-transform ${collapsed ? "-rotate-90" : ""}`} />
+                  <span className="flex-1 text-left">{g.group}</span>
+                </button>
+                {!collapsed && (
+                  <div className="space-y-0.5">
+                    {items.map((item) => (
+                      <button
+                        key={item.id}
+                        onClick={() => { setView(item.id); setMobileOpen(false); }}
+                        className={`w-full flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${view === item.id ? "bg-primary text-primary-foreground shadow-sm" : "hover:bg-muted text-muted-foreground hover:text-foreground"}`}
+                      >
+                        <item.icon className="w-4 h-4 shrink-0" />
+                        <span className="flex-1 text-left">{item.label}</span>
+                        {item.id === "alerts" && openAlerts > 0 && (
+                          <span className="text-[10px] bg-rose-500 text-white rounded-full px-1.5 min-w-[18px] h-[18px] flex items-center justify-center">{openAlerts}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}

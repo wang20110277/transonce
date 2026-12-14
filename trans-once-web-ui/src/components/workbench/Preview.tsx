@@ -26,10 +26,12 @@ export function Preview({
   tid,
   path,
   refreshKey,
+  root,
 }: {
   tid: string;
   path: string | null;
   refreshKey: number;
+  root?: string;
 }) {
   const [html, setHtml] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -41,11 +43,11 @@ export function Preview({
     if (!path) return;
     setLoading(true);
     setError(null);
-    api.workspace.file(tid, path)
+    api.workspace.file(tid, path, root)
       .then((f) => setHtml(f.content))
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [tid, path, refreshKey]);
+  }, [tid, path, refreshKey, root]);
 
   if (!path) {
     return (

@@ -1,5 +1,5 @@
 """Per-user agent conversations and chat-driven orchestration."""
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from psycopg2.extras import Json
 
 import acp_agent
@@ -21,13 +21,40 @@ def _conversation_or_404(tenant_id: str, conversation_id: str, user: dict) -> di
     return row
 
 
+def _project_or_400(tenant_id: str, project_id: str | None) -> str | None:
+    """会话归属项目校验：必须属于当前租户，否则拒绝（防跨租户挂载）。"""
+    if not project_id:
+        return None
+    row = db.fetch_one(
+        "SELECT id FROM projects WHERE id=%s AND tenant_id=%s", (project_id, tenant_id)
+    )
+    if not row:
+        raise HTTPException(400, "项目不存在或不属于当前团队")
+    return str(row["id"])
+
+
 @router.get("/conversations")
-def list_conversations(tenant_id: str, user: dict = Depends(get_current_user)):
+def list_conversations(
+    tenant_id: str,
+    project_id: str | None = Query(default=None, alias="projectId"),
+    unassigned: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    """会话列表：默认全量；?projectId= 只看某项目；?unassigned=1 只看未分组。
+
+    本地工作台左栏按「项目 → 对话」渲染：全量一次拉回（含 projectId）由
+    前端分组，也支持服务端过滤模式。"""
     load_tenant_context(user, tenant_id)
+    where = "tenant_id=%s AND user_id=%s"
+    args: list = [tenant_id, user["id"]]
+    if unassigned:
+        where += " AND project_id IS NULL"
+    elif project_id:
+        where += " AND project_id=%s"
+        args.append(_project_or_400(tenant_id, project_id))
     rows = db.fetch_all(
-        """SELECT * FROM conversations WHERE tenant_id=%s AND user_id=%s
-           ORDER BY updated_at DESC LIMIT 50""",
-        (tenant_id, user["id"]),
+        f"SELECT * FROM conversations WHERE {where} ORDER BY updated_at DESC LIMIT 50",
+        tuple(args),
     )
     return [serializers.conversation(r) for r in rows]
 
@@ -37,12 +64,13 @@ def create_conversation(tenant_id: str, body: dict = Body(default={}), user: dic
     ctx = load_tenant_context(user, tenant_id)
     agent = orchestration.ensure_personal_agent(ctx)
     row = db.execute_returning(
-        """INSERT INTO conversations (tenant_id, user_id, agent_id, title, context)
-           VALUES (%s, %s, %s, %s, %s) RETURNING *""",
+        """INSERT INTO conversations (tenant_id, user_id, agent_id, title, context, project_id)
+           VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
         (
             tenant_id, user["id"], agent["id"],
             body.get("title") or "与 Agent 的对话",
             Json(body.get("context") or {}),
+            _project_or_400(tenant_id, body.get("projectId")),
         ),
     )
     return serializers.conversation(row)
@@ -125,11 +153,12 @@ def quick_chat(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_
     else:
         agent = orchestration.ensure_personal_agent(ctx)
         conv = db.execute_returning(
-            """INSERT INTO conversations (tenant_id, user_id, agent_id, title, context)
-               VALUES (%s, %s, %s, %s, %s) RETURNING *""",
+            """INSERT INTO conversations (tenant_id, user_id, agent_id, title, context, project_id)
+               VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
             (
                 tenant_id, user["id"], agent["id"], content[:24] or "与 Agent 的对话",
                 Json(body.get("context") or {}),
+                _project_or_400(tenant_id, body.get("projectId")),
             ),
         )
     user_msg = db.execute_returning(

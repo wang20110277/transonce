@@ -4,7 +4,7 @@ import type {
   PipelineRun, Project, Requirement, Role, System, Codebase, TenantDetail,
   TenantSummary, TestRun, AgentRun, ActivityEvent, GitlabConnection, GitRepo,
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
-  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus,
+  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit,
 } from "../types";
 
 const BASE = "/api";
@@ -311,22 +311,46 @@ export const api = {
 
   workspace: {
     // 文件树懒加载：每次拉一层，path 为相对工作区根的目录路径。
-    tree: (tid: string, path = "") =>
-      get<{ path: string; entries: WorkbenchEntry[] }>(`${T(tid)}/workspace/tree?path=${encodeURIComponent(path)}`),
-    gitStatus: (tid: string) => get<WorkbenchGitStatus>(`${T(tid)}/workspace/git-status`),
-    file: (tid: string, path: string) =>
-      get<WorkbenchFile>(`${T(tid)}/workspace/file?path=${encodeURIComponent(path)}`),
-    saveFile: (tid: string, path: string, content: string) =>
-      put<{ path: string; size: number }>(`${T(tid)}/workspace/file`, { path, content }),
-    createEntry: (tid: string, parentPath: string, name: string, type: "file" | "dir") =>
-      post<{ ok: true }>(`${T(tid)}/workspace/entries`, { parentPath, name, type }),
-    renameEntry: (tid: string, path: string, newName: string) =>
-      post<{ ok: true }>(`${T(tid)}/workspace/entries/rename`, { path, newName }),
-    removeEntry: (tid: string, path: string) =>
-      del<{ ok: true }>(`${T(tid)}/workspace/entries?path=${encodeURIComponent(path)}`),
+    // root：对话工作目录（本机绝对路径，白名单锚定）；空 = 沙箱工作区。
+    tree: (tid: string, path = "", root?: string) =>
+      get<{ path: string; absPath?: string; entries: WorkbenchEntry[] }>(`${T(tid)}/workspace/tree?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitStatus: (tid: string, root?: string) =>
+      get<WorkbenchGitStatus>(`${T(tid)}/workspace/git-status${root ? `?root=${encodeURIComponent(root)}` : ""}`),
+    gitLog: (tid: string, root?: string, limit = 50) =>
+      get<GitCommit[]>(`${T(tid)}/workspace/git-log?limit=${limit}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitCommitDetail: (tid: string, sha: string, root?: string) =>
+      get<{ files: { status: string; path: string; oldPath?: string }[] }>(`${T(tid)}/workspace/git-commit?sha=${encodeURIComponent(sha)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitDiff: (tid: string, sha: string, path: string, root?: string) =>
+      get<{ diff: string }>(`${T(tid)}/workspace/git-diff?sha=${encodeURIComponent(sha)}&path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitRangeDiff: (tid: string, shaA: string, shaB: string, root?: string, path?: string) =>
+      get<{ diff: string; a: string; b: string }>(`${T(tid)}/workspace/git-range-diff?shaA=${encodeURIComponent(shaA)}&shaB=${encodeURIComponent(shaB)}${path ? `&path=${encodeURIComponent(path)}` : ""}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitFileLog: (tid: string, path: string, root?: string, limit = 50) =>
+      get<GitCommit[]>(`${T(tid)}/workspace/git-file-log?path=${encodeURIComponent(path)}&limit=${limit}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitInit: (tid: string, root?: string) =>
+      post<{ initialized: boolean; already: boolean; branch: string | null }>(`${T(tid)}/workspace/git-init`, { root }),
+    gitStage: (tid: string, paths: string[], root?: string) =>
+      post<WorkbenchGitStatus & { ok: true }>(`${T(tid)}/workspace/git-stage`, { paths, root }),
+    gitUnstage: (tid: string, paths: string[], root?: string) =>
+      post<WorkbenchGitStatus & { ok: true }>(`${T(tid)}/workspace/git-unstage`, { paths, root }),
+    gitCommit: (tid: string, message: string, root?: string) =>
+      post<WorkbenchGitStatus & { ok: true; summary: string }>(`${T(tid)}/workspace/git-commit`, { message, root }),
+    gitPush: (tid: string, root?: string) =>
+      post<WorkbenchGitStatus & { ok: true; output: string }>(`${T(tid)}/workspace/git-push`, { root }),
+    file: (tid: string, path: string, root?: string) =>
+      get<WorkbenchFile>(`${T(tid)}/workspace/file?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    saveFile: (tid: string, path: string, content: string, root?: string) =>
+      put<{ path: string; size: number }>(`${T(tid)}/workspace/file`, { path, content, root }),
+    createEntry: (tid: string, parentPath: string, name: string, type: "file" | "dir", root?: string) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/entries`, { parentPath, name, type, root }),
+    renameEntry: (tid: string, path: string, newName: string, root?: string) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/entries/rename`, { path, newName, root }),
+    moveEntry: (tid: string, path: string, destDir: string, root?: string) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/entries/move`, { path, destDir, root }),
+    removeEntry: (tid: string, path: string, root?: string) =>
+      del<{ ok: true }>(`${T(tid)}/workspace/entries?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
     // 本地成果上传远程制品仓（目录打包 zip / 单文件直传）。
-    publish: (tid: string, path: string, name?: string, requirementId?: string) =>
-      post<Artifact>(`${T(tid)}/workspace/publish`, { path, name, requirementId }),
+    publish: (tid: string, path: string, name?: string, requirementId?: string, root?: string) =>
+      post<Artifact>(`${T(tid)}/workspace/publish`, { path, name, requirementId, root }),
   },
 
   pipelines: {
@@ -420,19 +444,27 @@ export const api = {
   },
 
   chat: {
-    conversations: (tid: string) => get<Conversation[]>(`${T(tid)}/conversations`),
-    createConversation: (tid: string, context?: Record<string, unknown>) =>
-      post<Conversation>(`${T(tid)}/conversations`, { context }),
+    conversations: (tid: string, opts?: { projectId?: string; unassigned?: boolean }) => {
+      const q = new URLSearchParams();
+      if (opts?.projectId) q.set("projectId", opts.projectId);
+      if (opts?.unassigned) q.set("unassigned", "1");
+      const qs = q.toString();
+      return get<Conversation[]>(`${T(tid)}/conversations${qs ? `?${qs}` : ""}`);
+    },
+    createConversation: (tid: string, opts?: { projectId?: string; title?: string; context?: Record<string, unknown> }) =>
+      post<Conversation>(`${T(tid)}/conversations`, { projectId: opts?.projectId, title: opts?.title, context: opts?.context }),
     messages: (tid: string, cid: string) => get<import("../types").ChatMessage[]>(`${T(tid)}/conversations/${cid}/messages`),
     send: (tid: string, cid: string, content: string, context?: Record<string, unknown>, confirm = false) =>
       post<{ userMessage: import("../types").ChatMessage; assistantMessage: import("../types").ChatMessage }>(
         `${T(tid)}/conversations/${cid}/messages`, { content, context, confirm },
       ),
-    quick: (tid: string, content: string, context?: Record<string, unknown>, conversationId?: string, confirm = false) =>
+    quick: (tid: string, content: string, context?: Record<string, unknown>, opts?: { conversationId?: string; projectId?: string; confirm?: boolean }) =>
       post<{ conversation: Conversation; userMessage: import("../types").ChatMessage; assistantMessage: import("../types").ChatMessage }>(
-        `${T(tid)}/chat`, { content, context, conversationId, confirm },
+        `${T(tid)}/chat`, { content, context, conversationId: opts?.conversationId, projectId: opts?.projectId, confirm: opts?.confirm },
       ),
     remove: (tid: string, cid: string) => del<{ ok: true }>(`${T(tid)}/conversations/${cid}`),
+    updateConversation: (tid: string, cid: string, body: { title?: string; context?: Record<string, unknown> }) =>
+      patch<Conversation>(`${T(tid)}/conversations/${cid}`, body),
     cancel: (tid: string, cid: string) =>
       post<{ cancelled: boolean }>(`${T(tid)}/conversations/${cid}/cancel`),
   },
