@@ -470,6 +470,7 @@ export function LocalWorkbench({
                   refreshKey={refreshKey}
                   fileHistoryRequest={fileHistoryRequest}
                   onFileHistoryConsumed={() => setFileHistoryRequest(null)}
+                  onMutated={() => setRefreshKey((k) => k + 1)}
                   onOpenFile={(p) => {
                     setActivePath(p);
                     setTab("editor");

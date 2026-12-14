@@ -326,6 +326,18 @@ export const api = {
       get<{ diff: string; a: string; b: string }>(`${T(tid)}/workspace/git-range-diff?shaA=${encodeURIComponent(shaA)}&shaB=${encodeURIComponent(shaB)}${path ? `&path=${encodeURIComponent(path)}` : ""}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
     gitFileLog: (tid: string, path: string, root?: string, limit = 50) =>
       get<GitCommit[]>(`${T(tid)}/workspace/git-file-log?path=${encodeURIComponent(path)}&limit=${limit}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitBranches: (tid: string, root?: string) =>
+      get<{ current: string | null; branches: string[] }>(`${T(tid)}/workspace/git-branches${root ? `?root=${encodeURIComponent(root)}` : ""}`),
+    gitBranchCreate: (tid: string, name: string, root?: string, fromRef?: string) =>
+      post<{ ok: true; current: string | null; branches: string[] }>(`${T(tid)}/workspace/git-branch-create`, { name, root, fromRef }),
+    gitBranchCheckout: (tid: string, name: string, root?: string) =>
+      post<{ ok: true; current: string | null; branches: string[]; entries: WorkbenchGitStatus["entries"] }>(`${T(tid)}/workspace/git-branch-checkout`, { name, root }),
+    gitBranchDelete: (tid: string, name: string, root?: string, force = false) =>
+      post<{ ok: true; current: string | null; branches: string[] }>(`${T(tid)}/workspace/git-branch-delete`, { name, root, force }),
+    gitReset: (tid: string, sha: string, mode: "soft" | "mixed" | "hard", root?: string) =>
+      post<WorkbenchGitStatus & { ok: true }>(`${T(tid)}/workspace/git-reset`, { sha, mode, root }),
+    gitDiscard: (tid: string, paths: string[], root?: string) =>
+      post<WorkbenchGitStatus & { ok: true }>(`${T(tid)}/workspace/git-discard`, { paths, root }),
     gitInit: (tid: string, root?: string) =>
       post<{ initialized: boolean; already: boolean; branch: string | null }>(`${T(tid)}/workspace/git-init`, { root }),
     gitStage: (tid: string, paths: string[], root?: string) =>

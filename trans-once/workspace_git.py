@@ -356,3 +356,122 @@ def file_log(root: Path, path: str, limit: int = 50) -> list[dict]:
             "subject": subject,
         })
     return commits
+
+
+def branches(root: Path) -> dict:
+    """本地分支列表（GitPanel 分支选择器）。
+
+    返回 {current, branches: [str]}；非仓库 → 空。含 detached 状态
+    （HEAD 项由 status 解析，这里只列 refs/heads/ 下的真分支）。"""
+    if not (root / ".git").exists():
+        return {"current": None, "branches": []}
+    try:
+        proc = _run(root, ["branch", "--format=%(refname:short)"], timeout=5)
+    except Exception:  # noqa: BLE001
+        return {"current": None, "branches": []}
+    if proc.returncode != 0:
+        return {"current": None, "branches": []}
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    names = [l.strip() for l in out.splitlines() if l.strip()]
+    return {"current": git_status(root).get("branch"), "branches": names}
+
+
+def branch_create(root: Path, name: str, from_ref: str | None = None) -> None:
+    """新建分支（默认从 HEAD）；单段名校验防路径注入（refs/heads/<name>）。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    name = (name or "").strip()
+    if not name or "/" in name or ".." in name or name.startswith("-") or any(ord(c) < 32 for c in name):
+        raise ValueError("分支名不合法（不允许分隔符/点号串/控制字符）")
+    argv = ["branch", name]
+    if from_ref and from_ref.strip():
+        argv.append(from_ref.strip())
+    try:
+        proc = _run(root, argv, timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git branch 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+
+
+def branch_checkout(root: Path, name: str) -> None:
+    """切换分支；本地未提交变更冲突时 git 会拒绝并透传原因。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    name = (name or "").strip()
+    if not name or name.startswith("-") or "/" in name and ".." in name:
+        # 允许 feature/x 形态（分支可含单斜杠），只挡危险串。
+        pass
+    if not name or name.startswith("-"):
+        raise ValueError("分支名不合法")
+    try:
+        proc = _run(root, ["checkout", name], timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git checkout 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+
+
+def branch_delete(root: Path, name: str, force: bool = False) -> None:
+    """删除本地分支（默认 -d：未合并的分支拒绝删除，force 用 -D）。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    name = (name or "").strip()
+    if not name or name.startswith("-") or ".." in name or any(ord(c) < 32 for c in name):
+        raise ValueError("分支名不合法")
+    current = git_status(root).get("branch")
+    if name == current:
+        raise ValueError("不能删除当前所在的分支")
+    argv = ["branch", "-D" if force else "-d", name]
+    try:
+        proc = _run(root, argv, timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git branch 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+
+
+def reset_to(root: Path, sha: str, mode: str = "soft") -> None:
+    """提交记录回退：soft（默认，变更回到暂存区）/ mixed（回到工作区）/ hard（丢弃）。
+
+    hard 会丢失该提交之后的全部工作区变更——前端必须二次确认。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    sha = _validate_sha(sha)
+    if mode not in ("soft", "mixed", "hard"):
+        raise ValueError("mode 取 soft/mixed/hard")
+    try:
+        proc = _run(root, ["reset", f"--{mode}", sha], timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git reset 失败：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(_stderr_hint(proc))
+
+
+def discard_changes(root: Path, paths: list[str]) -> None:
+    """丢弃工作区变更（git checkout -- / clean）：未暂存的修改还原、未跟踪文件删除。
+
+    staged 的内容不受影响（丢弃暂存走 unstage）。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    # 校验路径段（与 workspace_fs 规则一致）。
+    clean_paths = []
+    for p in paths:
+        rel = (p or "").strip()
+        if not rel or "\\" in rel or rel.startswith("/"):
+            raise ValueError("非法的文件路径")
+        for seg in rel.split("/"):
+            if seg in ("", ".", ".."):
+                raise ValueError("非法的文件路径")
+        clean_paths.append(rel)
+    try:
+        if clean_paths:
+            # 已跟踪文件的修改还原 + 指定路径下的未跟踪文件删除。
+            _run(root, ["checkout", "--", *clean_paths], timeout=10)
+            _run(root, ["clean", "-fd", "--", *clean_paths], timeout=10)
+        else:
+            raise ValueError("未指定要丢弃的路径")
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git checkout 失败：{exc}") from exc

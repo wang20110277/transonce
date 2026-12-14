@@ -5,7 +5,7 @@
 //   非 git 仓库时引导一键初始化；操作输出与错误就地展示。
 import { useCallback, useEffect, useState } from "react";
 import {
-  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon,
+  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon, Trash2, Undo2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
@@ -38,6 +38,7 @@ export function GitPanel({
   onShowDiff,
   fileHistoryRequest,
   onFileHistoryConsumed,
+  onMutated,
 }: {
   tid: string;
   /** 对话工作目录（本机绝对路径）；空 = 沙箱工作区根。 */
@@ -49,6 +50,9 @@ export function GitPanel({
   /** 外部请求打开某文件的提交历史（文件树「历史」按钮）；消费后回调清空。 */
   fileHistoryRequest?: string | null;
   onFileHistoryConsumed?: () => void;
+  /** 任何改变工作区/仓库的操作（提交/切换/回退/丢弃/暂存）后回调，
+      LocalWorkbench 用它联动刷新文件树。 */
+  onMutated?: () => void;
 }) {
   const [git, setGit] = useState<WorkbenchGitStatus>({ branch: null, entries: {} });
   const [remote, setRemote] = useState<string | null>(null);
@@ -70,6 +74,87 @@ export function GitPanel({
   const [fileHistory, setFileHistory] = useState<string | null>(null);
   const [fileCommits, setFileCommits] = useState<GitCommit[]>([]);
   const [loadingFileLog, setLoadingFileLog] = useState(false);
+  // 分支选择器：当前分支可点 → 弹层（列表 + 新建）。
+  const [branchMenu, setBranchMenu] = useState(false);
+  const [branchList, setBranchList] = useState<string[]>([]);
+  const [newBranch, setNewBranch] = useState("");
+  const [creatingBranch, setCreatingBranch] = useState(false);
+
+  const loadBranches = () => {
+    api.workspace.gitBranches(tid, root || undefined)
+      .then((r) => setBranchList(r.branches || []))
+      .catch(() => {});
+  };
+
+  const checkout = (name: string) => {
+    if (name === git.branch) { setBranchMenu(false); return; }
+    void guard("checkout", async () => {
+      const r = await api.workspace.gitBranchCheckout(tid, name, root || undefined);
+      setGit({ branch: r.current, entries: r.entries || {} });
+      setOutput(`已切换到分支 ${name}`);
+      setBranchMenu(false);
+      onMutated?.();
+      refresh();
+    });
+  };
+
+  const deleteBranch = (name: string, force = false) => {
+    if (!tid) return;
+    void guard("branch-del", async () => {
+      await api.workspace.gitBranchDelete(tid, name, root || undefined, force);
+      setOutput(`已删除分支 ${name}`);
+      loadBranches();
+    });
+  };
+
+  // 回退弹窗（Electron 不支持 window.prompt，必须自绘）：
+  // {sha, subject} + 模式选择；hard 需额外确认。
+  const [resetDialog, setResetDialog] = useState<{ sha: string; subject: string; mode: "soft" | "mixed" | "hard" } | null>(null);
+
+  const doReset = () => {
+    if (!tid || !resetDialog) return;
+    const { sha, mode } = resetDialog;
+    if (mode === "hard" && !window.confirm("hard 模式会丢弃该提交之后的全部变更，且不可恢复。确定继续？")) return;
+    setResetDialog(null);
+    void guard("reset", async () => {
+      await api.workspace.gitReset(tid, sha, mode, root || undefined);
+      setOutput(`已回退（${mode}）到 ${sha.slice(0, 8)}`);
+      setFileHistory(null);
+      setExpandedCommit(null);
+      onMutated?.();
+      refresh();
+    });
+  };
+
+  const discardPaths = (paths: string[]) => {
+    if (!tid || !paths.length) return;
+    const label = paths.length === 1 ? paths[0] : `${paths.length} 个变更`;
+    if (!window.confirm(`丢弃「${label}」的工作区修改？\n· 未暂存的修改将被还原\n· 未跟踪文件将被删除\n· 已暂存内容不受影响\n此操作不可撤销。`)) return;
+    void guard("discard", async () => {
+      // 后端返回最新 git 状态——写回让变更列表即时清掉已丢弃项。
+      const r = await api.workspace.gitDiscard(tid, paths, root || undefined);
+      setGit({ branch: r.branch, entries: r.entries });
+      setOutput(`已丢弃 ${label}`);
+      onMutated?.();
+    });
+  };
+
+  const createBranch = async () => {
+    const name = newBranch.trim();
+    if (!tid || !name || creatingBranch) return;
+    setCreatingBranch(true);
+    setError(null);
+    try {
+      await api.workspace.gitBranchCreate(tid, name, root || undefined);
+      setNewBranch("");
+      setBranchList(await api.workspace.gitBranches(tid, root || undefined).then((r) => r.branches || []));
+      setOutput(`已创建分支 ${name}（未切换）`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreatingBranch(false);
+    }
+  };
 
   const openFileHistory = (path: string) => {
     setFileHistory(path);
@@ -180,6 +265,7 @@ export function GitPanel({
       setGit({ branch: r.branch, entries: r.entries });
       setMessage("");
       setOutput(`提交完成：${r.summary}`);
+      onMutated?.();
     });
 
   const doPush = () =>
@@ -220,6 +306,16 @@ export function GitPanel({
         {STAGE_LABEL[status]}
       </span>
       <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${STAGE_DOT[status]}`} />
+      {!stagedGroup && (
+        <Button
+          variant="ghost" size="icon" className="h-5 w-5 shrink-0 text-muted-foreground/60 hover:text-rose-500"
+          title="丢弃此文件的工作区修改（未暂存的还原 / 未跟踪的删除）"
+          disabled={!!busy}
+          onClick={(ev) => { ev.stopPropagation(); discardPaths([path]); }}
+        >
+          <Undo2 className="w-3 h-3" />
+        </Button>
+      )}
       <Button
         variant="ghost" size="icon" className="h-5 w-5 shrink-0"
         title="查看此文件的提交历史（含两版本比较）"
@@ -245,7 +341,82 @@ export function GitPanel({
       <div className="px-3 py-2 border-b flex items-center gap-1.5 shrink-0">
         <GitBranch className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
         {isRepo ? (
-          <span className="text-[11px] font-medium truncate">{git.branch}</span>
+          <div className="relative min-w-0 flex-1">
+            <button
+              className="flex items-center gap-1 text-[11px] font-medium truncate max-w-full hover:text-primary transition-colors"
+              title="切换分支"
+              onClick={() => {
+                setBranchMenu((v) => !v);
+                loadBranches();
+              }}
+            >
+              <GitBranch className="w-3 h-3 shrink-0" />
+              <span className="truncate">{git.branch}</span>
+              <ChevronDown className="w-3 h-3 shrink-0 text-muted-foreground" />
+            </button>
+            {branchMenu && (
+              <div className="absolute left-0 top-7 z-20 w-full min-w-[180px] rounded-lg border bg-popover shadow-lg p-1">
+                <div className="max-h-[200px] overflow-auto">
+                  {branchList.map((b) => (
+                    <div
+                      key={b}
+                      className={`group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition-colors ${b === git.branch ? "bg-primary/10 text-foreground font-medium" : "hover:bg-muted text-muted-foreground"}`}
+                    >
+                      <button
+                        className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                        title={b === git.branch ? "当前分支" : `切换到 ${b}`}
+                        onClick={() => checkout(b)}
+                      >
+                        <GitBranch className="w-3 h-3 shrink-0" />
+                        <span className="truncate flex-1">{b}</span>
+                        {b === git.branch && <span className="text-[10px] text-muted-foreground shrink-0">当前</span>}
+                      </button>
+                      {b !== git.branch && (
+                        <button
+                          className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground/50 hover:text-rose-500 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity"
+                          title="删除分支（未合并时提示强删）"
+                          onClick={() => {
+                            if (!window.confirm(`删除分支「${b}」？`)) return;
+                            void guard("branch-del", async () => {
+                              try {
+                                await api.workspace.gitBranchDelete(tid, b, root || undefined, false);
+                                setOutput(`已删除分支 ${b}`);
+                                loadBranches();
+                              } catch (e) {
+                                const msg = e instanceof Error ? e.message : String(e);
+                                if (window.confirm(`${msg}\n\n要用 -D 强制删除吗？（未合并的提交将丢失）`)) {
+                                  void guard("branch-del-force", async () => {
+                                    await api.workspace.gitBranchDelete(tid, b, root || undefined, true);
+                                    setOutput(`已强删分支 ${b}`);
+                                    loadBranches();
+                                  });
+                                }
+                              }
+                            });
+                          }}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {!branchList.length && <p className="px-2 py-1.5 text-[10px] text-muted-foreground">（无分支）</p>}
+                </div>
+                <div className="flex items-center gap-1 border-t mt-1 pt-1">
+                  <input
+                    value={newBranch}
+                    onChange={(e) => setNewBranch(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void createBranch(); } }}
+                    placeholder="新分支名…"
+                    className="flex-1 min-w-0 rounded-md border bg-background px-2 py-1 text-[11px] outline-none focus:ring-1 focus:ring-ring"
+                  />
+                  <Button variant="ghost" size="icon" className="h-6 w-6" title="新建分支（不切换）" disabled={!newBranch.trim() || creatingBranch} onClick={() => void createBranch()}>
+                    {creatingBranch ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
         ) : (
           <button
             className="text-[11px] text-muted-foreground hover:text-foreground underline decoration-dotted underline-offset-2"
@@ -332,6 +503,14 @@ export function GitPanel({
                     {compareA === c.hash ? "基准" : "比较"}
                   </button>
                 )}
+                <button
+                  className="shrink-0 text-[10px] px-1.5 py-0.5 rounded text-muted-foreground/70 hover:text-amber-600 hover:bg-muted transition-colors"
+                  title={`回退到此处（${c.short}）——soft 保留变更为暂存`}
+                  onClick={(ev) => { ev.stopPropagation(); setResetDialog({ sha: c.hash, subject: c.subject, mode: "soft" }); }}
+                >
+                  <Undo2 className="w-3 h-3 inline" />
+                  回退
+                </button>
               </div>
             ))}
           </div>
@@ -406,6 +585,14 @@ export function GitPanel({
                       {compareA === c.hash ? "基准" : "比较"}
                     </button>
                   )}
+                  <button
+                    className="shrink-0 text-[10px] px-1.5 py-0.5 rounded text-muted-foreground/70 hover:text-amber-600 hover:bg-muted transition-colors"
+                    title={`回退到此处（${c.short}）——soft 保留变更为暂存`}
+                    onClick={(ev) => { ev.stopPropagation(); setResetDialog({ sha: c.hash, subject: c.subject, mode: "soft" }); }}
+                  >
+                    <Undo2 className="w-3 h-3 inline" />
+                    回退
+                  </button>
                 </div>
                 {isExpanded && (
                   <div className="ml-6 mt-0.5 mb-1 space-y-0.5">
@@ -506,6 +693,14 @@ export function GitPanel({
                     onClick={() => void unstagePaths([])}
                   >全部取消</button>
                 )}
+                {changes.length > 0 && (
+                  <button
+                    className="text-[10px] text-muted-foreground/70 hover:text-rose-600"
+                    title="丢弃全部未暂存变更（已暂存不动）"
+                    disabled={!!busy}
+                    onClick={() => discardPaths(changes.map(([p]) => p))}
+                  >全部丢弃</button>
+                )}
               </div>
               {changes.map(([p, s]) => renderFile(p, s, false))}
               {!changes.length && <p className="px-4 py-1 text-[10px] text-muted-foreground/60">（无未暂存变更）</p>}
@@ -524,6 +719,44 @@ export function GitPanel({
       </>
       )}
 
+      {/* 回退确认弹窗（Electron 无 window.prompt，自绘） */}
+      {resetDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6" onClick={() => setResetDialog(null)}>
+          <div className="bg-card border rounded-xl shadow-2xl max-w-sm w-full p-4 space-y-3" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center gap-2">
+              <Undo2 className="w-4 h-4 text-amber-600 shrink-0" />
+              <p className="text-sm font-medium flex-1">回退提交记录</p>
+              <button className="text-muted-foreground hover:text-foreground" onClick={() => setResetDialog(null)}>✕</button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              回退到 <span className="font-mono text-foreground">{resetDialog.sha.slice(0, 8)}</span>「{resetDialog.subject}」，该提交之后的记录将被撤销。
+            </p>
+            <div className="space-y-1.5">
+              {([
+                { value: "soft", label: "soft — 变更保留在暂存区（推荐，不丢内容）" },
+                { value: "mixed", label: "mixed — 变更退回工作区（未暂存）" },
+                { value: "hard", label: "hard — 变更全部丢弃（危险！）" },
+              ] as const).map((opt) => (
+                <label key={opt.value} className={`flex items-center gap-2 rounded-md border px-2.5 py-2 text-xs cursor-pointer transition-colors ${resetDialog.mode === opt.value ? "border-primary bg-primary/5" : "hover:bg-muted"}`}>
+                  <input
+                    type="radio"
+                    checked={resetDialog.mode === opt.value}
+                    onChange={() => setResetDialog({ ...resetDialog, mode: opt.value })}
+                  />
+                  <span className={opt.value === "hard" ? "text-rose-600 dark:text-rose-400" : ""}>{opt.label}</span>
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <Button variant="outline" size="sm" onClick={() => setResetDialog(null)}>取消</Button>
+              <Button size="sm" variant={resetDialog.mode === "hard" ? "destructive" : "default"} onClick={doReset}>
+                <Undo2 className="w-3.5 h-3.5 mr-1" />
+                确认回退（{resetDialog.mode}）
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

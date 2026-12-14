@@ -156,6 +156,105 @@ def git_file_log(
         raise _bad_request(exc)
 
 
+@router.get("/workspace/git-branches")
+def git_branches(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """本地分支列表 + 当前分支。"""
+    load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, user, root)
+    return workspace_git.branches(base)
+
+
+@router.post("/workspace/git-branch-create")
+def git_branch_create(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """新建分支（默认从 HEAD）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    try:
+        workspace_git.branch_create(base, body.get("name") or "", (body.get("fromRef") or "").strip() or None)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.git_branch_created", {"name": body.get("name")})
+    return {"ok": True, **workspace_git.branches(base)}
+
+
+@router.post("/workspace/git-branch-checkout")
+def git_branch_checkout(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """切换分支（未提交变更冲突时 git 拒绝并透传原因）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    try:
+        workspace_git.branch_checkout(base, body.get("name") or "")
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.git_branch_checkout", {"name": body.get("name")})
+    return {"ok": True, **workspace_git.branches(base), "entries": workspace_git.git_status(base).get("entries", {})}
+
+
+@router.post("/workspace/git-branch-delete")
+def git_branch_delete(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """删除本地分支（force=true 用 -D 强删未合并分支）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    try:
+        workspace_git.branch_delete(base, body.get("name") or "", bool(body.get("force")))
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.git_branch_deleted", {"name": body.get("name"), "force": bool(body.get("force"))})
+    return {"ok": True, **workspace_git.branches(base)}
+
+
+@router.post("/workspace/git-reset")
+def git_reset(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """提交记录回退到指定提交（soft=变更留暂存区 / mixed=留工作区 / hard=丢弃，需二次确认）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    mode = (body.get("mode") or "soft").strip()
+    try:
+        workspace_git.reset_to(base, body.get("sha") or "", mode)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.git_reset", {"sha": body.get("sha"), "mode": mode})
+    return {"ok": True, **workspace_git.git_status(base)}
+
+
+@router.post("/workspace/git-discard")
+def git_discard(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """丢弃工作区变更（已暂存内容不动；未跟踪文件被删除，需确认）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    paths = [p for p in (body.get("paths") or []) if isinstance(p, str) and p.strip()]
+    try:
+        workspace_git.discard_changes(base, paths)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.git_discarded", {"count": len(paths)})
+    return {"ok": True, **workspace_git.git_status(base)}
+
+
 @router.post("/workspace/git-init")
 def init_repo(
     tenant_id: str,
