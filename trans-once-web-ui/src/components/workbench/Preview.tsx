@@ -37,11 +37,14 @@ export function Preview({
   path,
   refreshKey,
   root,
+  devActivateKey = 0,
 }: {
   tid: string;
   path: string | null;
   refreshKey: number;
   root?: string;
+  /** 聊天「启动并预览」激活信号（LocalWorkbench 递增）：收到即拉取 dev 状态。 */
+  devActivateKey?: number;
 }) {
   const [html, setHtml] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -64,6 +67,16 @@ export function Preview({
     setDevError(null);
     setShowLog(false);
   }, [tid, root]);
+
+  // 聊天驱动激活（「启动并预览」）：立即拉一次 dev 状态——starting 则
+  // 进入轮询、running 则直接渲染（含先手动停止过再由聊天重启的场景）。
+  useEffect(() => {
+    if (!tid || !root || devActivateKey === 0) return;
+    api.workspace.devStatus(tid, root)
+      .then((s) => setDev(s))
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [devActivateKey]);
 
   // starting 期间轮询直到 running / stopped。
   useEffect(() => {

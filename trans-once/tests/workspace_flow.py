@@ -174,6 +174,7 @@ def main() -> int:
     run_publish_checks()
     run_prototype_checks()
     run_prototype_iteration_checks()
+    run_runserver_checks()
 
     total = passed + len(failed)
     print(f"\nworkspace_flow: {passed}/{total} passed")
@@ -838,6 +839,72 @@ def run_prototype_iteration_checks() -> None:
          patch.object(orch, "log_activity", _fake_activity):
         _, result = orch._handle_prototype(_Ctx(), "生成一个测试原型", proto_dir=evil_dir)
     check("evil proto_dir degrades to fresh generation", result.get("kind") == "prototype")
+
+
+def run_runserver_checks() -> None:
+    """runserver 意图：聊天驱动 dev server（路由 + 无目录指引 + start/stop 语义）。"""
+    from unittest.mock import patch
+
+    import orchestration as orch
+
+    print("\n[runserver: classify routing]")
+    check("start phrase routed to runserver", orch.classify("启动并预览") == "runserver")
+    check("run phrase routed to runserver", orch.classify("帮我跑起来") == "runserver")
+    check("npm phrase routed to runserver", orch.classify("npm run dev 跑一下") == "runserver")
+    check("stop phrase routed to runserver", orch.classify("停掉服务器") == "runserver")
+    check("plain chat not hijacked", orch.classify("帮我写个登录页") == "chat")
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    events: list[tuple] = []
+
+    def _fake_activity(ctx, type_, payload=None, **kw):
+        events.append((type_, payload or {}))
+
+    print("\n[runserver: no workdir gives guidance]")
+    try:
+        orch._handle_runserver(_Ctx(), "启动并预览")
+        check("no workdir raises ValueError", False, "no raise")
+    except ValueError as e:
+        check("no workdir raises ValueError", "工作目录" in str(e))
+
+    print("\n[runserver: start and stop semantics]")
+    started: dict = {}
+
+    def _fake_start(base, command):
+        started["base"] = str(base)
+        started["command"] = command
+        return {"status": "starting", "port": None, "pid": 1, "command": command, "ready": False, "returnCode": None, "logTail": None}
+
+    def _fake_stop(base):
+        started["stopped"] = str(base)
+        return {"status": "stopped", "port": None, "pid": None, "command": None, "ready": False, "returnCode": None, "logTail": None}
+
+    local_root = Path(tempfile.mkdtemp(prefix="runserver-"))
+    with patch("workspace_dev.start", _fake_start), \
+         patch("workspace_dev.stop", _fake_stop), \
+         patch.object(orch.workspace_fs, "local_roots", lambda: [local_root]), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_runserver(_Ctx(), "启动并预览", str(local_root))
+    check("start invoked on resolved workdir", started.get("base") == os.path.realpath(local_root))
+    check("start uses npm run dev", started.get("command") == "npm run dev")
+    check("action kind is devserver", result.get("kind") == "devserver")
+    check("starting status surfaced", result.get("status") == "starting")
+    check("reply mentions preview tab", "预览" in reply, reply)
+    check("dev started activity logged", any(e[0] == "workspace.dev_started_by_chat" for e in events))
+
+    events.clear()
+    with patch("workspace_dev.start", _fake_start), \
+         patch("workspace_dev.stop", _fake_stop), \
+         patch.object(orch.workspace_fs, "local_roots", lambda: [local_root]), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_runserver(_Ctx(), "停掉服务器", str(local_root))
+    check("stop invoked on resolved workdir", started.get("stopped") == os.path.realpath(local_root))
+    check("stop action kind is devserver", result.get("kind") == "devserver")
+    check("stopped status surfaced", result.get("status") == "stopped")
+    check("dev stopped activity logged", any(e[0] == "workspace.dev_stopped_by_chat" for e in events))
 
 if __name__ == "__main__":
     raise SystemExit(main())

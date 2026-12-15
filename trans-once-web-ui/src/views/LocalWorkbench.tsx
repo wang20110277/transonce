@@ -40,6 +40,8 @@ export function LocalWorkbench({
   const [sidePanel, setSidePanel] = useState<"files" | "git">("files");
   const [activePath, setActivePath] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
+  // 聊天「启动并预览」激活运行模式的信号量（每次 +1 触发 Preview 拉取状态）。
+  const [devActivateKey, setDevActivateKey] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
   const [publish, setPublish] = useState<{ path: string; isDir: boolean; name: string } | null>(null);
   const [publishing, setPublishing] = useState(false);
@@ -367,6 +369,12 @@ export function LocalWorkbench({
             if (result.kind === "prototypeExit") {
               setRefreshKey((k) => k + 1);
             }
+            // 聊天驱动 dev server（「启动并预览」）：切预览页签并触发
+            // Preview 拉取运行状态（starting 轮询 → running 渲染）。
+            if (result.kind === "devserver") {
+              setTab("preview");
+              setDevActivateKey((k) => k + 1);
+            }
             // writefile 动作：Agent 生成的文档真实落盘 → 刷新文件树并打开编辑。
             if (result.kind === "file" && typeof result.path === "string") {
               setRefreshKey((k) => k + 1);
@@ -497,7 +505,7 @@ export function LocalWorkbench({
               onBack={() => setTab("editor")}
             />
           ) : (
-            <Preview tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} />
+            <Preview tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
           )}
         </div>
       </section>

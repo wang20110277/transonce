@@ -178,6 +178,7 @@ function actionLabel(kind: string): string {
     prototype: "原型",
     prototypeExit: "原型定稿",
     file: "文件",
+    devserver: "运行",
     none: "对话",
   };
   return labels[kind] ?? kind;

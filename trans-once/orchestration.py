@@ -597,6 +597,17 @@ def autopilot(
 
 INTENTS = [
     ("autopilot", ("全流程", "全链路", "端到端", "一键", "autopilot", "全部跑", "自动化完成")),
+    # runserver 在 writefile/prototype 之前匹配：「启动并预览/跑起来/停掉
+    # 服务器」是本地工作台的 dev server 动作——接平台 workspace_dev（预览区
+    # 直连渲染 + HMR），绝不能掉进 chat 让 Agent 自己起一个一次性进程
+    # （会话结束即死，预览区还不知情）。
+    ("runserver", (
+        "启动并预览", "运行并预览", "启动预览", "预览项目", "跑起来", "起服务",
+        "启动开发服务器", "启动dev", "启动 dev", "run server", "npm run dev",
+        "跑一下项目", "打开预览", "启动项目",
+        "停掉服务器", "停止服务器", "停止预览", "关掉服务器", "停止 dev", "停掉 dev",
+        "停止运行", "停掉运行", "stop server", "停止开发服务器",
+    )),
     # writefile 在 prototype 之前匹配：「生成…保存/写入 xxx.md」这类话是
     # 本地工作台的文件写入动作（真实落盘），不是原型也不只是聊天。
     ("writefile", ("保存为", "保存到", "保存", "写入", "新建文件", "存为", "writefile", "保存文件")),
@@ -612,6 +623,9 @@ INTENTS = [
     ("monitor", ("监控", "告警", "巡检", "健康", "monitor")),
     ("extract", ("会议", "纪要", "提取", "meeting")),
 ]
+
+# runserver 的停止侧关键词（启动侧在 INTENTS 里）。
+_RUNSERVER_STOP_KEYS = ("停掉", "停止", "关掉", "stop")
 
 
 # Intents that mutate external state and therefore need explicit confirmation.
@@ -818,6 +832,57 @@ def _proto_root(ctx: TenantContext, workdir: str = ""):
     if not workdir:
         return root
     return workspace_fs.resolve_in_root(root, workdir)
+
+
+def _handle_runserver(
+    ctx: TenantContext, message: str, workdir: str = "",
+) -> tuple[str, dict]:
+    """runserver 意图：聊天直接驱动本地工作台的 dev server（Stitch 式手感）。
+
+    「启动并预览/跑起来」→ workspace_dev.start（平台托管的进程：预览区直连
+    渲染 + HMR，生命周期随后端）；「停掉服务器」→ stop。必须挂在对话工作
+    目录上（root 白名单锚定）——没有目录时给明确指引而不是自己起一次性进程。
+    启动后 starting → 前端轮询 status 翻 running 即渲染（预览页签自动切换由
+    action_result 驱动）。"""
+    import workspace_dev
+
+    action = "stop" if any(k in message for k in _RUNSERVER_STOP_KEYS) else "start"
+    if not workdir or not os.path.isabs(workdir):
+        raise ValueError("运行 dev server 需要先选择本机工作目录——点对话区左上角「选目录」指向项目根目录（含 package.json）")
+    base = workspace_fs.resolve_local_workdir(workdir)
+    if base is None:
+        raise ValueError("工作目录不在允许范围内，请重新选择")
+
+    if action == "stop":
+        result = workspace_dev.stop(base)
+        log_activity(ctx, "workspace.dev_stopped_by_chat", {"workdir": str(base)})
+        return (
+            "dev server 已停止。需要再跑起来时说「启动并预览」即可。",
+            {"kind": "devserver", "status": "stopped", "port": None},
+        )
+
+    result = workspace_dev.start(base, "npm run dev")
+    if result["status"] == "stopped" and result.get("returnCode") is not None:
+        # 进程秒退：带日志尾部诊断（依赖缺失/脚本不存在等）。
+        raise ValueError(
+            f"dev server 启动失败（exit {result['returnCode']}）：\n{result.get('logTail') or '（无输出）'}"
+        )
+    log_activity(ctx, "workspace.dev_started_by_chat", {"workdir": str(base), "port": result.get("port")})
+    if result["status"] == "running":
+        reply = (
+            f"dev server 已就绪（http://127.0.0.1:{result['port']}）——右侧「预览」页签正在渲染，"
+            "改代码保存即自动刷新（HMR）。说「停掉服务器」可随时停止。"
+        )
+    else:
+        reply = (
+            "dev server 正在启动（首次冷启动可能需要十几秒）——右侧「预览」页签就绪后自动渲染，"
+            "说「停掉服务器」可随时停止。"
+        )
+    return reply, {
+        "kind": "devserver",
+        "status": result["status"],
+        "port": result.get("port"),
+    }
 
 QUESTION_HINTS = (
     "怎么", "如何", "是什么", "为什么", "能否", "是否可以", "介绍", "说明",
@@ -1065,6 +1130,11 @@ def handle_chat(
 
         elif intent == "writefile":
             reply, result = _handle_writefile(ctx, message, agent, str(context.get("workdir") or ""))
+
+        elif intent == "runserver":
+            # 聊天直接驱动 dev server：预览区经 action_result 联动（见前端
+            # LocalWorkbench 的 devserver 处理——切预览页签并自动拉状态）。
+            reply, result = _handle_runserver(ctx, message, str(context.get("workdir") or ""))
 
         elif intent == "prototype":
             reply, result = _handle_prototype(
