@@ -111,6 +111,21 @@ function autostartBackend() {
   spawn('/bin/bash', [script], {detached: true, stdio: 'ignore', cwd: path.dirname(script)}).unref();
 }
 
+// 本地工作台「运行」预览：沙箱 iframe（opaque origin，无 Origin 头）直连
+// http://127.0.0.1:<dev port>。Vite 等 dev server 对无 Origin 的跨源 module
+// 请求不回 Access-Control-Allow-Origin → <script type=module> 被 CORS 拦 →
+// 页面白屏。这里给本机回环响应注入 ACAO:* 放行（只影响 localhost/127.0.0.1，
+// 且沙箱 iframe 本来就是 opaque origin，不会借平台身份发跨站请求）。
+function installDevPreviewCorsHook() {
+  const {session} = require('electron');
+  const filter = {urls: ['http://127.0.0.1/*', 'http://localhost/*']};
+  session.defaultSession.webRequest.onHeadersReceived(filter, (details, cb) => {
+    const headers = details.responseHeaders || {};
+    headers['access-control-allow-origin'] = ['*'];
+    cb({responseHeaders: headers});
+  });
+}
+
 function handleApp(req) {
   const p = decodeURIComponent(new URL(req.url).pathname);
   if (p === '/__desktop/loading') return page(LOADING_HTML);
@@ -315,6 +330,7 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(() => {
     setupMenu();
+    installDevPreviewCorsHook();
     return boot();
   });
   app.on('window-all-closed', () => {
