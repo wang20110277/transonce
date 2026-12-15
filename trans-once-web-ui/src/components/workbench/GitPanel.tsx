@@ -5,7 +5,7 @@
 //   非 git 仓库时引导一键初始化；操作输出与错误就地展示。
 import { useCallback, useEffect, useState } from "react";
 import {
-  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon, Trash2, Undo2,
+  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon, Trash2, Undo2, FolderOpen,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
@@ -350,7 +350,6 @@ export function GitPanel({
                 loadBranches();
               }}
             >
-              <GitBranch className="w-3 h-3 shrink-0" />
               <span className="truncate">{git.branch}</span>
               <ChevronDown className="w-3 h-3 shrink-0 text-muted-foreground" />
             </button>
@@ -434,8 +433,8 @@ export function GitPanel({
 
       {root && (
         <div className="px-3 py-1.5 border-b bg-muted/30 flex items-center gap-1.5 shrink-0" title={`工作目录：${root}`}>
-          <GitBranch className="w-3 h-3 text-muted-foreground shrink-0" />
-          <span className="text-[10px] text-muted-foreground truncate">{root}</span>
+          <FolderOpen className="w-3 h-3 text-sky-500 shrink-0" />
+          <span className="text-[10px] text-muted-foreground truncate">{root}/</span>
         </div>
       )}
 
