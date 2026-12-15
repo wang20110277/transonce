@@ -16,6 +16,10 @@ AGENT_MAX_PROMPT_CHARS = int(os.getenv("AGENT_MAX_PROMPT_CHARS", "120000"))
 # Optional working directory for agent CLIs. Defaults to a throwaway temp dir so
 # a CLI can never read the platform's own .env / database credentials.
 AGENT_WORKDIR = os.getenv("AGENT_WORKDIR", "")
+# 本地工作台 dev server（预览真实前端项目）用的 npm/node 可执行文件：
+# 默认交给 PATH 解析（npm 通常同前缀自带 node）；桌面打包场景可显式钉死。
+NPM_BIN = os.getenv("NPM_BIN", "npm")
+NODE_BIN = os.getenv("NODE_BIN", "node")
 # Tools disabled for text-only JSON generation (claude provider).
 AGENT_CLI_DISALLOWED_TOOLS = os.getenv(
     "AGENT_CLI_DISALLOWED_TOOLS",

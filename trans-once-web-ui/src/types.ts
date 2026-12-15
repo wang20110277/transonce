@@ -615,3 +615,14 @@ export type WorkbenchFile = {
   size: number;
   truncated: boolean;
 };
+
+/** dev server 运行状态（本地工作台「运行」预览真实前端项目）。 */
+export type DevServerStatus = {
+  status: "starting" | "running" | "stopped";
+  port: number | null;
+  pid: number | null;
+  command: string | null;
+  ready: boolean;
+  returnCode: number | null;
+  logTail: string | null;
+};

@@ -4,7 +4,7 @@ import type {
   PipelineRun, Project, Requirement, Role, System, Codebase, TenantDetail,
   TenantSummary, TestRun, AgentRun, ActivityEvent, GitlabConnection, GitRepo,
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
-  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit,
+  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus,
 } from "../types";
 
 const BASE = "/api";
@@ -363,6 +363,15 @@ export const api = {
     // 本地成果上传远程制品仓（目录打包 zip / 单文件直传）。
     publish: (tid: string, path: string, name?: string, requirementId?: string, root?: string) =>
       post<Artifact>(`${T(tid)}/workspace/publish`, { path, name, requirementId, root }),
+    // dev server（预览真实前端项目）：启动/状态/停止/日志。
+    devStart: (tid: string, root: string, command?: string) =>
+      post<DevServerStatus>(`${T(tid)}/workspace/dev/start`, { root, command }),
+    devStatus: (tid: string, root: string) =>
+      get<DevServerStatus>(`${T(tid)}/workspace/dev/status?root=${encodeURIComponent(root)}`),
+    devStop: (tid: string, root: string) =>
+      post<DevServerStatus>(`${T(tid)}/workspace/dev/stop`, { root }),
+    devLogs: (tid: string, root: string) =>
+      get<{ log: string; port: number | null; status: string }>(`${T(tid)}/workspace/dev/logs?root=${encodeURIComponent(root)}`),
   },
 
   pipelines: {

@@ -15,6 +15,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 import storage
+import workspace_dev
 import workspace_fs
 import workspace_git
 import workspace_publish
@@ -471,3 +472,70 @@ def delete_entry(
         raise _bad_request(exc)
     log_activity(ctx, "workspace.entry_deleted", {"path": path})
     return {"ok": True}
+
+
+# --- dev server（本地工作台「运行」预览真实前端项目）------------------------
+
+
+def _resolve_local_root(tenant_id: str, user: dict, root: str | None) -> Path:
+    """dev server 只面向本机目录：root 必填且必须锚定白名单。
+
+    沙箱工作区（平台 data/ 下）没有用户真实的 node_modules，跑不起来。"""
+    value = (root or "").strip()
+    if not value or value == "browse":
+        raise HTTPException(400, "运行 dev server 需要先选择本机工作目录")
+    try:
+        resolved = workspace_fs.resolve_local_workdir(value)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    if resolved is None:
+        raise HTTPException(400, "运行 dev server 需要先选择本机工作目录")
+    return resolved
+
+
+@router.post("/workspace/dev/start")
+def dev_start(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    """启动工作目录的前端 dev server（幂等），预览区用返回端口直连预览。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    command = (body.get("command") or "").strip() or "npm run dev"
+    try:
+        result = workspace_dev.start(base, command)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    if result["status"] == "stopped" and result.get("returnCode") is not None:
+        # 进程秒退：把日志尾部带回去辅助诊断（依赖缺失/脚本不存在等）。
+        raise HTTPException(400, f"dev server 启动失败（exit {result['returnCode']}）：\n{result.get('logTail') or '（无输出）'}")
+    log_activity(ctx, "workspace.dev_started", {"workdir": str(base), "command": command, "port": result.get("port")})
+    return result
+
+
+@router.get("/workspace/dev/status")
+def dev_status(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    return workspace_dev.status(base)
+
+
+@router.post("/workspace/dev/stop")
+def dev_stop(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    result = workspace_dev.stop(base)
+    log_activity(ctx, "workspace.dev_stopped", {"workdir": str(base)})
+    return result
+
+
+@router.get("/workspace/dev/logs")
+def dev_logs(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    return workspace_dev.logs(base)

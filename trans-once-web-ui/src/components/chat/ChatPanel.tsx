@@ -175,6 +175,9 @@ function actionLabel(kind: string): string {
     pipelineRun: "流水线",
     deployment: "部署",
     autopilot: "一键研发",
+    prototype: "原型",
+    prototypeExit: "原型定稿",
+    file: "文件",
     none: "对话",
   };
   return labels[kind] ?? kind;

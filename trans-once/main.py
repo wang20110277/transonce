@@ -40,6 +40,11 @@ async def lifespan(app: FastAPI):
         except Exception as e:  # keep the API bootable; surface the reason
             log.warning("admin bootstrap skipped/failed: %s", e)
     yield
+    # 关停本地工作台拉起的 dev server：它们是本进程的子进程，
+    # 不回收会泄漏端口与进程（workspace_dev.stop_all 幂等）。
+    import workspace_dev
+
+    workspace_dev.stop_all()
 
 
 app = FastAPI(title="transonce", version="1.0.0", lifespan=lifespan)

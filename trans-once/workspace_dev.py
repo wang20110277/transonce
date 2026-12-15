@@ -1,0 +1,262 @@
+"""研发工作台「运行」层——本地 dev server 进程生命周期管理。
+
+本地工作台预览区不止能渲染静态 HTML：选定工作目录里的真实前端项目
+（如 Vite/React 应用）可由后端拉起 `npm run dev`，前端用沙箱 iframe 直连
+`http://127.0.0.1:<port>` 预览。沙箱 iframe 是 opaque origin（无 Origin 头），
+实测可通过 Vite 6.4 的 WS 握手校验——保留 HMR（保存即刷新）。
+
+设计要点（安全与生命周期）：
+- 启动命令白名单（npm run dev / npm start / yarn dev / pnpm dev），argv 列表
+  拼接无 shell 插值；不追加任何端口参数——workspace 包装脚本（如
+  `npm run dev -w apps/web`）会吞掉透传参数（实测转成裸位置参数），端口控制
+  不可靠，改为**端口发现**：启动日志解析 Local: 行 + 常见 dev 端口段扫描；
+- 就绪判定：进程存活 + 发现的端口探活通过；
+- 每工作目录一个 dev server（key = 锚定后的绝对路径），重复启动幂等返回；
+- 进程异常退出保留退出码与日志尾部供诊断；启动日志上限 512KB 滚存；
+- 清理分两档：stop 单停；stop_all 供 API shutdown 钩子全停——dev server 是
+  uvicorn 的子进程，后端退出必须连带回收，否则端口与进程泄漏。
+
+纯本地能力：本模块不含 HTTP / 租户语义，ValueError 是非法输入的唯一出口
+（由路由层转 400），与 workspace_fs / workspace_git 同一约定。
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import config
+
+# 前端框架的 dev server 启动命令特征（用户可选其一；不支持任意命令防注入）。
+ALLOWED_START_COMMANDS = ("npm run dev", "npm start", "yarn dev", "pnpm dev")
+
+# 启动到 ready 的宽限（秒）：冷启动（workspace 脚本 + 依赖加载）偶尔较慢。
+READY_TIMEOUT_SECONDS = 90.0
+# 启动日志上限（字节）：滚存，防失控脚本拖垮内存。
+STARTUP_LOG_MAX_BYTES = 512 * 1024
+# 日志尾部诊断保留量（字节）：进程异常退出时带回问题现场。
+LOG_TAIL_BYTES = 8 * 1024
+# 已知 dev server 端口解析正则：Vite/webpack/Next/Umi 的 Local 行。
+_PORT_RE = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\]):(\d{4,5})")
+
+_process_lock = threading.Lock()
+# key = workdir（锚定后的绝对路径）→ 进程条目。
+_processes: dict[str, dict] = {}
+
+
+def status(workdir: Path) -> dict:
+    """指定工作目录的 dev server 状态（无则 stopped）。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if not entry:
+            return _stopped_status()
+        return _live_status(entry)
+
+
+def start(workdir: Path, command: str) -> dict:
+    """启动（幂等）：同一目录已有 server 直接返回状态。
+
+    command 必须是白名单成员；不传端口参数（见模块头），端口靠日志解析 +
+    端口扫描发现。启动即返回 starting，前端轮询 status 拿 running/port。"""
+    key = str(workdir)
+    if command not in ALLOWED_START_COMMANDS:
+        raise ValueError(f"不支持的启动命令「{command}」——可选：{' / '.join(ALLOWED_START_COMMANDS)}")
+    if not (workdir / "package.json").exists():
+        raise ValueError("该目录没有 package.json，无法启动前端 dev server")
+
+    with _process_lock:
+        existing = _processes.get(key)
+        if existing:
+            current = _live_status(existing)
+            if current["status"] != "stopped":
+                return current
+            # 已停：清理旧记录后允许重启。
+            _processes.pop(key, None)
+
+        launcher, *rest = command.split()
+        proc = subprocess.Popen(
+            [launcher, *rest],  # noqa: S603 — argv 列表拼接，无 shell 插值
+            cwd=str(workdir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "PATH": _node_dir_on_path()},
+            start_new_session=True,  # 自成进程组：整组终止（npm 会派生子进程）
+        )
+        entry = {
+            "proc": proc,
+            "port": None,
+            "command": command,
+            "workdir": key,
+            "started_at": time.time(),
+            "log": "",
+        }
+        _processes[key] = entry
+        threading.Thread(target=_consume_output, args=(entry,), daemon=True).start()
+        # 后台发现端口：不打断本调用，前端轮询 status 获取结果。
+        threading.Thread(target=_discover_port, args=(entry,), daemon=True).start()
+        return _live_status(entry)
+
+
+def stop(workdir: Path) -> dict:
+    """停止单个目录的 dev server（幂等：未运行也返回 stopped）。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if not entry:
+            return _stopped_status()
+        _terminate(entry)
+        _processes.pop(key, None)
+        return _stopped_status()
+
+
+def stop_all() -> None:
+    """停止全部 dev server——API shutdown 钩子调用，杜绝进程泄漏。"""
+    with _process_lock:
+        for entry in list(_processes.values()):
+            _terminate(entry)
+        _processes.clear()
+
+
+def logs(workdir: Path) -> dict:
+    """启动日志（滚存截断到上限）。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if not entry:
+            return {"log": "", "port": None, "status": "stopped"}
+        return {
+            "log": entry["log"][-STARTUP_LOG_MAX_BYTES:],
+            "port": entry["port"],
+            "status": _live_status(entry)["status"],
+        }
+
+
+# --- 内部工具 ------------------------------------------------------------
+
+
+def _stopped_status() -> dict:
+    return {"status": "stopped", "port": None, "pid": None, "command": None, "ready": False, "returnCode": None, "logTail": None}
+
+
+def _live_status(entry: dict) -> dict:
+    proc: subprocess.Popen = entry["proc"]
+    if proc.poll() is not None:
+        # 进程已退出：保留退出码与日志尾部诊断。
+        return {
+            "status": "stopped",
+            "port": entry["port"],
+            "pid": None,
+            "command": entry["command"],
+            "ready": False,
+            "returnCode": proc.returncode,
+            "logTail": entry["log"][-LOG_TAIL_BYTES:],
+        }
+    if entry["port"] is None:
+        # 尚未发现端口且超时 → 视为停止（可重试）。
+        if time.time() - entry["started_at"] > READY_TIMEOUT_SECONDS:
+            _terminate(entry)
+            _processes.pop(entry["workdir"], None)
+            return _stopped_status()
+        return {"status": "starting", "port": None, "pid": proc.pid, "command": entry["command"], "ready": False, "returnCode": None, "logTail": None}
+    # 端口在手：探活确认（用户手动 kill / 崩溃场景翻成 stopped）。
+    if not _probe(entry["port"]):
+        _terminate(entry)
+        _processes.pop(entry["workdir"], None)
+        return _stopped_status()
+    return {"status": "running", "port": entry["port"], "pid": proc.pid, "command": entry["command"], "ready": True, "returnCode": None, "logTail": None}
+
+
+def _consume_output(entry: dict) -> None:
+    """后台读 stdout（合并 stderr）：滚存日志（截断）。
+
+    端口发现不在这里做——解析 Local: 行只是必要条件，探活确认由
+    _discover_port / _live_status 做。"""
+    proc: subprocess.Popen = entry["proc"]
+    try:
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="replace")
+            entry["log"] = (entry["log"] + line)[-STARTUP_LOG_MAX_BYTES:]
+    except Exception:
+        pass
+
+
+def _discover_port(entry: dict) -> None:
+    """发现 dev server 的监听端口：日志解析 Local: 行 → 探活确认。
+
+    日志解析是主路径（Vite/webpack/Next 都会打 Local: 行）；端口扫描仅在
+    日志超 15s 仍无端口行时兜底（自定义脚本吞输出）——避免抢在日志前
+    误配用户本机已占用的端口。超时未发现交由 _live_status 翻 stopped。"""
+    deadline = time.time() + READY_TIMEOUT_SECONDS
+    scan_since = None  # 日志无端口行满 15s 后才启用扫描兜底
+    while time.time() < deadline:
+        # 1) 日志解析（主路径）
+        m = _PORT_RE.search(entry["log"])
+        if m:
+            port = int(m.group(1))
+            if _probe(port):
+                entry["port"] = port
+                return
+        # 2) 端口扫描兜底（吞日志脚本场景；避开启动瞬间的既有占用）
+        if scan_since is None and time.time() - entry["started_at"] > 15.0:
+            scan_since = time.time()
+        if scan_since is not None and time.time() - scan_since > 2.0:
+            port = _scan_for_listener()
+            if port and _probe(port):
+                entry["port"] = port
+                return
+        # 进程已死：诊断交 _live_status
+        if entry["proc"].poll() is not None:
+            return
+        time.sleep(0.5)
+
+
+def _scan_for_listener() -> int | None:
+    """扫常见 dev 端口段：返回第一个有监听的端口（无归属校验，尽力而为）。
+
+    已知局限：若用户本机 3000 等端口被别的服务占着，可能误配端口——影响仅是
+    预览显示错误页面，stop/清理仍按进程组，无泄漏；日志解析（路径 1）通常
+    已给出正确端口，这里只是吞日志脚本的兜底。"""
+    for port in (3000, 3001, 3002, 3003, 5173, 5174, 8080, 3300, 3301, 3302):
+        if _probe(port):
+            return port
+    return None
+
+
+def _terminate(entry: dict) -> None:
+    """终止进程组（SIGTERM → 3s 后 SIGKILL 兜底）。"""
+    proc: subprocess.Popen = entry["proc"]
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _probe(port: int, timeout: float = 0.3) -> bool:
+    """端口探活：有监听即视为健康（够用且零依赖）。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _node_dir_on_path() -> str:
+    """PATH 前置 node 所在目录：npm 派生的子进程需要同前 node。"""
+    node = shutil.which("node")
+    if not node:
+        return os.environ.get("PATH", "")
+    return f"{Path(node).parent}{os.pathsep}{os.environ.get('PATH', '')}"

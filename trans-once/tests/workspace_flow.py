@@ -173,6 +173,7 @@ def main() -> int:
     run_router_checks()
     run_publish_checks()
     run_prototype_checks()
+    run_prototype_iteration_checks()
 
     total = passed + len(failed)
     print(f"\nworkspace_flow: {passed}/{total} passed")
@@ -442,6 +443,27 @@ def run_router_checks() -> None:
         resp = client.get(f"/api/tenants/{TENANT}/workspace/tree?path=", headers=hdr)
         check("write visible in tree", resp.status_code == 200 and
               any(e["name"] == "nope.txt" for e in resp.json()["entries"]), str(resp.status_code))
+
+        # --- dev server 路由（本地工作台「运行」）--------------------------
+        # 与真实 dev server 的交互（start/stop 生命周期）在冒烟环境覆盖；
+        # 这里验证路由层契约：本地 root 必填、命令白名单、越权目录拒绝。
+        print("\n[router: dev server start gates]")
+        activity_log.clear()
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/dev/start",
+                           json={"root": ""}, headers=hdr)
+        check("dev start without root rejected 400", resp.status_code == 400, f"{resp.status_code}")
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/dev/start",
+                           json={"root": "/nonexistent/path/nope"}, headers=hdr)
+        check("dev start with bad root rejected 400", resp.status_code == 400, f"{resp.status_code}")
+        resp = client.post(f"/api/tenants/{TENANT}/workspace/dev/start",
+                           json={"root": str(api_root), "command": "rm -rf /"}, headers=hdr)
+        check("dev start with non-whitelisted command rejected 400", resp.status_code == 400, f"{resp.status_code}")
+        resp = client.get(f"/api/tenants/{TENANT}/workspace/dev/status", headers=hdr)
+        check("dev status without root rejected 400", resp.status_code == 400, f"{resp.status_code}")
+        ctx_permissions.clear()
+        resp = client.post(f"/api/tenants/{OTHER_TENANT}/workspace/dev/start",
+                           json={"root": str(api_root)}, headers=hdr)
+        check("cross-tenant dev start 404", resp.status_code == 404, str(resp.status_code))
     finally:
         for p in patches:
             p.stop()
@@ -726,6 +748,96 @@ def run_prototype_checks() -> None:
          patch.object(orch, "log_activity", _fake_activity):
         _, r = orch._handle_prototype(_Ctx(), "a/b  ../登录 c")
     check("slug sanitized (no separators/..)", "/" not in r["dir"].split("/")[-1] and ".." not in r["dir"].split("/")[-1], r["dir"])
+
+
+def run_prototype_iteration_checks() -> None:
+    """Stitch 式迭代闭环：classify 路由 + 修改稿 prompt + 同目录覆写 + 清理。"""
+    import json as _json
+    from unittest.mock import patch
+
+    import agents as agents_module
+    import orchestration as orch
+
+    tmp = Path(tempfile.mkdtemp(prefix="workspace-iter-"))
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    def _fake_activity(ctx, type_, payload=None, **kw):
+        pass
+
+    print("\n[prototype iteration: classify routing]")
+    check("no context falls to chat", orch.classify("按钮改成蓝色") == "chat")
+    check("exit phrase without prototypeDir hits prototype keyword",
+          orch.classify("原型定稿") == "prototype")
+    check("modification routed to prototype when dir remembered",
+          orch.classify("按钮改成蓝色", {"prototypeDir": "prototypes/login"}) == "prototype")
+    check("exit phrase routed to prototype_exit",
+          orch.classify("原型定稿", {"prototypeDir": "prototypes/login"}) == "prototype_exit")
+    check("question stays chat even with dir remembered",
+          orch.classify("这个按钮怎么改成蓝色？", {"prototypeDir": "prototypes/login"}) == "chat")
+    check("writefile keywords still win over iteration",
+          orch.classify("把说明保存为 readme.md", {"prototypeDir": "prototypes/login"}) == "writefile")
+
+    print("\n[prototype iteration: modification prompt carries current files]")
+    captured: dict = {}
+
+    def _fake_run_json(system, user, provider=None, model=None):
+        captured["system"] = system
+        captured["user"] = user
+        return {"files": [{"path": "index.html", "content": "<h1>v2</h1>"}]}
+
+    # 先造一个现有原型目录。
+    proto_dir = tmp / "prototypes" / "login"
+    proto_dir.mkdir(parents=True)
+    (proto_dir / "index.html").write_text("<h1>v1</h1>", encoding="utf-8")
+    (proto_dir / "old.css").write_text("body{}", encoding="utf-8")
+
+    with patch.object(agents_module, "_run_json", _fake_run_json), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_prototype(
+            _Ctx(), "标题改成 v2", proto_dir="prototypes/login",
+        )
+    check("current version passed to generator",
+          "<h1>v1</h1>" in captured.get("user", "") and "old.css" in captured.get("user", ""))
+    check("instruction carried in prompt", "v2" in captured.get("user", ""))
+    check("system prompt demands preservation",
+          "保留" in captured.get("system", ""))
+    check("iteration writes same dir",
+          (proto_dir / "index.html").read_text(encoding="utf-8") == "<h1>v2</h1>")
+    check("agent-deleted file removed from dir", not (proto_dir / "old.css").exists())
+    check("action_result keeps dir", result.get("dir") == "prototypes/login", str(result.get("dir")))
+    check("reply says updated", "更新" in reply, reply)
+
+    print("\n[prototype iteration: dead dir falls back to fresh generation]")
+    (proto_dir / "index.html").unlink()
+
+    def _fresh_gen(*args, **kwargs):
+        captured["current"] = kwargs.get("current")
+        return {"files": [{"path": "index.html", "content": "<h1>fresh</h1>"}]}
+
+    with patch.object(orch.agents, "generate_prototype_page", _fresh_gen), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        _, result = orch._handle_prototype(
+            _Ctx(), "生成一个全新的登录页原型", proto_dir="prototypes/login",
+        )
+    check("no index.html means no current version", captured.get("current") is None)
+    check("falls back to message slug dir",
+          result.get("dir") == "prototypes/" + orch._prototype_slug("生成一个全新的登录页原型"),
+          str(result.get("dir")))
+
+    print("\n[prototype iteration: traversal proto_dir rejected safely]")
+    # 恶意 proto_dir（带 ..）：resolve_in_root 拒绝 → current=None → 走全新生成，
+    # 不抛 500。
+    evil_dir = "../../etc"
+    with patch.object(orch.agents, "generate_prototype_page", _fresh_gen), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        _, result = orch._handle_prototype(_Ctx(), "生成一个测试原型", proto_dir=evil_dir)
+    check("evil proto_dir degrades to fresh generation", result.get("kind") == "prototype")
 
 if __name__ == "__main__":
     raise SystemExit(main())

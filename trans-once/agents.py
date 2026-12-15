@@ -352,21 +352,40 @@ def generate_code(
 
 def generate_prototype_page(
     description: str, provider: str | None = None, model: str | None = None,
+    current: list[dict] | None = None,
 ) -> dict:
     """生成本地工作台可实时预览的零依赖单页原型包（代码即原型）。
 
     约束写进 prompt：无构建链、无 CDN/外链/fetch（预览沙箱零网络），
-    同一份代码自适应桌面与 390px 手机视口。"""
-    system = _prompt(
-        "prototype",
-        "输出单个 JSON 对象 {files:[{path,content}]}，是一个可直接在浏览器运行的单页原型包："
-        "必须包含 index.html（唯一入口），且 index.html 必须自包含——所有 script/style 全部内联，"
-        "不引用任何外部文件（预览沙箱中相对导入不可达，多文件拆分留给正式实现阶段）；"
-        "零依赖——禁止引用任何 CDN、外链 script/link、fetch/XHR；"
-        "同一份代码需自适应桌面宽屏与 390px 手机视口（用 matchMedia/容器查询）；"
-        "假数据直接写在脚本内；文件数 ≤ 40、单文件 ≤ 256 KB、总量 ≤ 512 KB。",
-    )
-    result = _run_json(system, f"原型需求：{description}", provider, model)
+    同一份代码自适应桌面与 390px 手机视口。
+
+    current = 当前版本的文件列表（Stitch 式迭代）：传入时走「修改稿」——
+    prompt 携带现有代码，要求在保持未提及部分不变的前提下输出完整新版本。"""
+    if current:
+        files_part = "\n".join(
+            f"--- {f.get('path')} ---\n{f.get('content', '')}" for f in current[:12]
+        )
+        system = _prompt(
+            "prototype",
+            "输出单个 JSON 对象 {files:[{path,content}]}，是对现有原型的修改稿："
+            "保留用户未提及的部分原样，只按指令调整；仍必须包含自包含的 index.html，"
+            "所有 script/style 全部内联，零依赖——禁止 CDN、外链、fetch/XHR；"
+            "同一份代码需自适应桌面宽屏与 390px 手机视口；"
+            "文件数 ≤ 40、单文件 ≤ 256 KB、总量 ≤ 512 KB。",
+        )
+        user = f"现有原型代码：\n{files_part}\n\n修改指令：{description}"
+    else:
+        system = _prompt(
+            "prototype",
+            "输出单个 JSON 对象 {files:[{path,content}]}，是一个可直接在浏览器运行的单页原型包："
+            "必须包含 index.html（唯一入口），且 index.html 必须自包含——所有 script/style 全部内联，"
+            "不引用任何外部文件（预览沙箱中相对导入不可达，多文件拆分留给正式实现阶段）；"
+            "零依赖——禁止引用任何 CDN、外链 script/link、fetch/XHR；"
+            "同一份代码需自适应桌面宽屏与 390px 手机视口（用 matchMedia/容器查询）；"
+            "假数据直接写在脚本内；文件数 ≤ 40、单文件 ≤ 256 KB、总量 ≤ 512 KB。",
+        )
+        user = f"原型需求：{description}"
+    result = _run_json(system, user, provider, model)
     if isinstance(result, dict) and isinstance(result.get("files"), list) and result["files"]:
         return result
     raise RuntimeError("原型生成失败：Agent 未返回有效的文件包")

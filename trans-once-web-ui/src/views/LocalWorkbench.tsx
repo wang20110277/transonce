@@ -363,6 +363,10 @@ export function LocalWorkbench({
               setTab("preview");
               setRefreshKey((k) => k + 1);
             }
+            // 原型定稿退出：文件树刷新（产物在原位），不切页签。
+            if (result.kind === "prototypeExit") {
+              setRefreshKey((k) => k + 1);
+            }
             // writefile 动作：Agent 生成的文档真实落盘 → 刷新文件树并打开编辑。
             if (result.kind === "file" && typeof result.path === "string") {
               setRefreshKey((k) => k + 1);

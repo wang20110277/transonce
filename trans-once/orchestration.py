@@ -694,7 +694,8 @@ def _handle_writefile(
 
 
 def _handle_prototype(
-    ctx: TenantContext, message: str, agent: dict | None = None, workdir: str = ""
+    ctx: TenantContext, message: str, agent: dict | None = None, workdir: str = "",
+    proto_dir: str | None = None,
 ) -> tuple[str, dict]:
     """原型意图：Agent 生成零依赖单页包，经三重校验后落工作区 prototypes/<slug>/。
 
@@ -703,9 +704,36 @@ def _handle_prototype(
     （Stitch 式手感）；「确认」发生在上传远程制品仓那一步
     （workspace.publish）。任何校验不过抛 ValueError，由 handle_chat
     外层 except 降级为文本回复——坏包永不阻塞对话。
-    """
+
+    proto_dir = 对话上下文记住的原型目录（context.prototypeDir）：迭代轮次
+    传入——读取该目录现有文件作为「当前版本」交给 Agent 出修改稿，并覆盖
+    写回同一目录（预览页签刷新即见新版本）；为空 = 首次生成（新 slug 目录）。"""
+    root = _proto_root(ctx, workdir)
+    # 迭代：读当前版本文件（index.html 缺失视为目录失效 → 回落首次生成）。
+    current: list[dict] | None = None
+    if proto_dir:
+        proto_rel = proto_dir.strip().strip("/")
+        proto_path = None
+        try:
+            proto_path = workspace_fs.resolve_in_root(root, proto_rel) if proto_rel else None
+        except ValueError:
+            proto_path = None
+        if proto_path and proto_path.is_dir() and (proto_path / "index.html").is_file():
+            files: list[dict] = []
+            for p in sorted(proto_path.rglob("*")):
+                if not p.is_file() or p.stat().st_size > 128 * 1024:
+                    continue
+                rel = p.relative_to(proto_path).as_posix()
+                try:
+                    files.append({"path": rel, "content": p.read_text(encoding="utf-8")})
+                except (UnicodeDecodeError, OSError):
+                    continue
+            if files and len(files) <= PROTOTYPE_MAX_FILES:
+                current = files
+
     bundle = agents.generate_prototype_page(
         message, (agent or {}).get("provider"), (agent or {}).get("model") or None,
+        current=current,
     )
     files = bundle.get("files")
     if not isinstance(files, list) or not files:
@@ -715,8 +743,12 @@ def _handle_prototype(
     if not any(f.get("path") == "index.html" for f in files):
         raise ValueError("原型包缺少 index.html 入口")
 
-    slug = _prototype_slug(message)
-    rel_dir = f"prototypes/{slug}"
+    if current is not None and proto_dir:
+        # 迭代轮：沿用记忆的原型目录（修改指令不再适合当 slug 来源）。
+        rel_dir = proto_dir.strip().strip("/")
+    else:
+        slug = _prototype_slug(message)
+        rel_dir = f"prototypes/{slug}"
     total = 0
     plan: list[tuple[str, str]] = []
     for f in files:
@@ -733,17 +765,37 @@ def _handle_prototype(
         if total > PROTOTYPE_MAX_TOTAL_BYTES:
             raise ValueError("原型包总量超过上限 512 KB")
         rel = f"{rel_dir}/{path}"
-        workspace_fs.resolve_in_root(_proto_root(ctx, workdir), rel)  # 越界/分隔符在此拦截
+        workspace_fs.resolve_in_root(root, rel)  # 越界/分隔符在此拦截
         plan.append((rel, content))
 
     for rel, content in plan:  # 全部校验通过才落盘（不留半包）
-        workspace_fs.write_file_atomic(_proto_root(ctx, workdir), rel, content)
+        workspace_fs.write_file_atomic(root, rel, content)
 
-    log_activity(ctx, "workspace.prototype_generated", {"dir": rel_dir, "files": len(plan)})
-    reply = (
-        f"原型已生成并写入工作区 {rel_dir}/（{len(plan)} 个文件）——右侧「预览」页签即时渲染，"
-        "继续描述要改的地方（例如「按钮改成蓝色」）即可迭代；满意后在工作台「上传到远程」归档。"
-    )
+    # 迭代轮清理：上一版有、这一版没有的文件（Agent 主动删除）→ 移除，
+    # 避免旧文件残留在预览里（引用关系已断）。index.html 必然在 plan 中。
+    if current is not None:
+        new_paths = {rel.removeprefix(f"{rel_dir}/") for rel, _ in plan}
+        for old in current:
+            old_path = old.get("path")
+            if isinstance(old_path, str) and old_path not in new_paths:
+                try:
+                    workspace_fs.delete_entry(root, f"{rel_dir}/{old_path}")
+                except ValueError:
+                    pass  # 已不存在/非法路径：幂等忽略
+
+    log_activity(ctx, "workspace.prototype_generated", {
+        "dir": rel_dir, "files": len(plan), "iteration": current is not None,
+    })
+    if current is not None:
+        reply = (
+            f"原型已更新（{rel_dir}/，{len(plan)} 个文件）——右侧「预览」页签即时渲染新版本，"
+            "继续描述要改的地方即可；满意后在右栏「上传到远程」归档，或说「原型定稿」结束迭代。"
+        )
+    else:
+        reply = (
+            f"原型已生成并写入工作区 {rel_dir}/（{len(plan)} 个文件）——右侧「预览」页签即时渲染，"
+            "继续描述要改的地方（例如「按钮改成蓝色」）即可迭代；满意后在工作台「上传到远程」归档。"
+        )
     return reply, {
         "kind": "prototype",
         "dir": rel_dir,
@@ -772,17 +824,31 @@ QUESTION_HINTS = (
     "流程", "区别", "吗？", "吗?",
 )
 
+# 原型迭代退出短语：说这些话时清掉 context.prototypeDir 回到普通对话，
+# 不再把后续消息当成对原型的修改指令。
+PROTOTYPE_EXIT_PHRASES = ("原型定稿", "定稿", "原型完成", "完成原型", "就这样", "可以了", "结束迭代")
 
-def classify(message: str) -> str:
+
+def classify(message: str, context: dict | None = None) -> str:
     m = message.strip().lower()
+    stripped = message.strip()
     # A question is never an instruction: never deploy because someone asked
     # "how does deployment work?". 疑问开头（怎么/如何/为什么）与句尾问号/吗
     # 是强提问信号，无论后文是否带动作词都判 chat。
     if m.endswith(("?", "？", "吗?", "吗？")) or m.startswith(("怎么", "如何", "为什么", "什么是", "介绍一下", "介绍下")):
         return "chat"
+    # 原型迭代退出短语：仅当对话记住原型目录时拦截（「原型定稿」含「原型」
+    # 关键词，必须抢在 INTENTS 之前判定，否则会被当新一轮生成）。
+    if (context or {}).get("prototypeDir") and stripped in PROTOTYPE_EXIT_PHRASES:
+        return "prototype_exit"
     for intent, keys in INTENTS:
         if any(k in m for k in keys):
             return intent
+    # Stitch 式迭代：对话记住原型目录（context.prototypeDir）时，其余非疑问
+    # 消息默认视为对当前原型的修改指令——这是本地工作台原型闭环的核心路由
+    # （否则「按钮改成蓝色」会掉进 chat，Agent 只动嘴不改文件）。
+    if (context or {}).get("prototypeDir"):
+        return "prototype"
     return "chat"
 
 
@@ -887,7 +953,7 @@ def handle_chat(
 ) -> dict:
     context = conversation.get("context") or {}
     pending = context.get("pendingAction") or {}
-    intent = classify(message)
+    intent = classify(message, context)
 
     if (
         not confirm
@@ -946,6 +1012,22 @@ def handle_chat(
     result = None
     reply = ""
 
+    # 原型迭代退出：清掉记忆的原型目录，回到普通对话（不再把后续消息
+    # 当修改指令路由）。
+    if intent == "prototype_exit":
+        proto_dir = context.pop("prototypeDir")
+        conversation["context"] = context
+        db.execute(
+            "UPDATE conversations SET context=%s WHERE id=%s",
+            (Json(context), conversation["id"]),
+        )
+        return _persist_message(
+            conversation,
+            f"原型迭代已结束（{proto_dir}）。产物保留在工作区，可随时在右栏预览、编辑或「上传到远程」归档；需要再改时说「继续修改原型」即可。",
+            "prototype",
+            {"kind": "prototypeExit", "dir": proto_dir},
+        )
+
     try:
         if intent == "extract":
             meeting_id = context.get("meetingId")
@@ -985,7 +1067,18 @@ def handle_chat(
             reply, result = _handle_writefile(ctx, message, agent, str(context.get("workdir") or ""))
 
         elif intent == "prototype":
-            reply, result = _handle_prototype(ctx, message, agent, str(context.get("workdir") or ""))
+            reply, result = _handle_prototype(
+                ctx, message, agent, str(context.get("workdir") or ""),
+                proto_dir=context.get("prototypeDir") or None,
+            )
+            # 记住原型目录：后续消息据此路由进迭代轮（Stitch 式闭环）。
+            if result.get("dir"):
+                context["prototypeDir"] = result["dir"]
+                conversation["context"] = context
+                db.execute(
+                    "UPDATE conversations SET context=%s WHERE id=%s",
+                    (Json(context), conversation["id"]),
+                )
 
         elif intent == "design":
             req = _context_requirement(ctx, message, context)
