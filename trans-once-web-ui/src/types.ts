@@ -363,6 +363,8 @@ export type Pipeline = {
   description?: string | null;
   stages: PipelineStage[];
   trigger: string;
+  jenkinsConnectionId?: string | null;
+  jenkinsJob?: string | null;
   createdAt: string;
 };
 
@@ -375,6 +377,8 @@ export type PipelineRun = {
   stages: PipelineStage[];
   log?: string | null;
   simulated?: boolean;
+  jenkinsBuildNumber?: number | null;
+  jenkinsBuildUrl?: string | null;
   startedAt: string;
   endedAt?: string | null;
 };
@@ -414,12 +418,71 @@ export type GitlabConnection = {
   status: "active" | "error";
   account?: string | null;
   insecureTls?: boolean;
+  isActive?: boolean;
   hasToken?: boolean;
   tokenMasked?: string | null;
   lastSyncAt?: string | null;
   lastError?: string | null;
   repoCount?: number | null;
   createdAt?: string;
+};
+
+// --- CI/CD：Jenkins 连接与任务绑定 ---
+
+export type JenkinsConnection = {
+  id: string;
+  tenantId?: string;
+  name: string;
+  baseUrl?: string | null;
+  username?: string | null;
+  status: "active" | "error";
+  account?: string | null;
+  insecureTls?: boolean;
+  isActive?: boolean;
+  hasToken?: boolean;
+  tokenMasked?: string | null;
+  lastSyncAt?: string | null;
+  lastError?: string | null;
+  boundPipelines?: number | null;
+  createdAt?: string;
+};
+
+export type JenkinsJob = {
+  name: string;
+  url?: string | null;
+  color?: string | null;
+};
+
+// --- 集成配置：统一视图与存储端点 ---
+
+export type StorageEndpoint = {
+  id: string;
+  name: string;
+  endpoint: string;
+  accessKey: string;
+  hasSecretKey?: boolean;
+  secretKeyMasked?: string | null;
+  bucket: string;
+  useTls: boolean;
+  isActive?: boolean;
+};
+
+export type StorageEndpointView = StorageEndpoint & {
+  hasSecretKey: boolean;
+  secretKeyMasked: string | null;
+  isActive: boolean;
+};
+
+export type IntegrationsSummary = {
+  gitlab: GitlabConnection[];
+  jenkins: JenkinsConnection[];
+  storage: {
+    endpoints: StorageEndpoint[];
+    activeEndpoint: string | null;
+    envFallback: { endpoint: string | null; inUse: boolean };
+  } | null;
+  executionMode: string;
+  canManage: { gitlab: boolean; jenkins: boolean; storage: boolean };
 };
 
 export type GitRepo = {
@@ -598,6 +661,8 @@ export type WorkbenchEntry = {
 export type WorkbenchGitStatus = {
   branch: string | null;
   entries: Record<string, "staged" | "modified" | "untracked">;
+  /** 字母状态码（A=新增 M=修改 D=删除 R=改名 U=未跟踪）→ VSCode 风格彩色徽标。 */
+  letters?: Record<string, string>;
 };
 
 /** git 提交历史条目（GitPanel「历史」区）。 */

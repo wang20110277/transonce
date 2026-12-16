@@ -15,6 +15,7 @@ import { DevelopmentBoard } from "./components/DevelopmentBoard";
 import { TestingCenter } from "./components/TestingCenter";
 import { DeploymentCenter } from "./components/DeploymentCenter";
 import { CodeRepos } from "./views/CodeRepos";
+import { Integrations } from "./views/Integrations";
 import { GlobalAIChat } from "./components/GlobalAIChat";
 import { Dashboard } from "./views/Dashboard";
 import { Projects } from "./views/Projects";
@@ -140,6 +141,7 @@ export default function App() {
       case "development": return <DevelopmentBoard />;
       case "testing": return <TestingCenter />;
       case "repos": return <CodeRepos />;
+      case "integrations": return <Integrations />;
       case "artifacts": return <Artifacts />;
       case "pipelines": return <Pipelines />;
       case "deployment": return <DeploymentCenter />;

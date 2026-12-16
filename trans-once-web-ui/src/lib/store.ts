@@ -3,6 +3,7 @@ import type {
   Alert, Artifact, Dashboard, Deployment, DevTask, Environment, Meeting, Monitor,
   Pipeline, PipelineRun, Project, Requirement, TestRun, AgentRun, ActivityEvent,
   TenantDetail, GitlabConnection, GitRepo, RepoAccessRequest, AlertChannel,
+  JenkinsConnection,
 } from "../types";
 import { api } from "../services/api";
 
@@ -24,6 +25,7 @@ export type WorkspaceState = {
   repoRequests: RepoAccessRequest[];
   pipelines: Pipeline[];
   pipelineRuns: PipelineRun[];
+  jenkinsConnections: JenkinsConnection[];
   deployments: Deployment[];
   environments: Environment[];
   monitors: Monitor[];
@@ -51,6 +53,7 @@ const initial: WorkspaceState = {
   repoRequests: [],
   pipelines: [],
   pipelineRuns: [],
+  jenkinsConnections: [],
   deployments: [],
   environments: [],
   monitors: [],
@@ -100,7 +103,7 @@ export async function loadWorkspace(tenantId: string, force = false): Promise<vo
     const [
       detail, dashboard, projects, meetings, requirements, tasks, testRuns,
       artifacts, connections, repos, myRepoRequests, repoRequests,
-      pipelines, pipelineRuns, deployments, environments, monitors,
+      pipelines, pipelineRuns, jenkinsConnections, deployments, environments, monitors,
       alerts, alertChannels, agentRuns, activity,
     ] = await Promise.all([
       safe(api.tenants.detail(tenantId), null),
@@ -117,6 +120,8 @@ export async function loadWorkspace(tenantId: string, force = false): Promise<vo
       safe(api.coderepos.requests(tenantId), []),
       safe(api.pipelines.list(tenantId), []),
       safe(api.pipelines.runs(tenantId), []),
+      // 无 pipelines 菜单权限的成员 403 → 空数组，页面按无连接渲染。
+      safe(api.jenkins.connections(tenantId), []),
       safe(api.deployments.list(tenantId), []),
       safe(api.environments.list(tenantId), []),
       safe(api.monitors.list(tenantId), []),
@@ -130,7 +135,7 @@ export async function loadWorkspace(tenantId: string, force = false): Promise<vo
       tenantId, loading: false,
       detail, dashboard, projects, meetings, requirements, tasks, testRuns,
       artifacts, connections, repos, myRepoRequests, repoRequests,
-      pipelines, pipelineRuns, deployments, environments, monitors,
+      pipelines, pipelineRuns, jenkinsConnections, deployments, environments, monitors,
       alerts, alertChannels, agentRuns, activity,
       error: detail ? null : "加载工作空间失败或没有访问权限",
     });

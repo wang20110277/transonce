@@ -199,11 +199,32 @@ def gitlab_connection(r: dict) -> dict:
         "status": r.get("status"),
         "account": r.get("account"),
         "insecureTls": bool(r.get("insecure_tls")),
+        "isActive": bool(r.get("is_active")),
         "hasToken": bool(r.get("token_enc")),
         "tokenMasked": mask_secret(decrypt_secret(r.get("token_enc"))),
         "lastSyncAt": _iso(r.get("last_sync_at")),
         "lastError": r.get("last_error"),
         "repoCount": r.get("repo_count"),
+        "createdAt": _iso(r.get("created_at")),
+    }
+
+
+def jenkins_connection(r: dict) -> dict:
+    return {
+        "id": _s(r["id"]),
+        "tenantId": _s(r.get("tenant_id")),
+        "name": r["name"],
+        "baseUrl": r.get("base_url"),
+        "username": r.get("username"),
+        "status": r.get("status"),
+        "account": r.get("account"),
+        "insecureTls": bool(r.get("insecure_tls")),
+        "isActive": bool(r.get("is_active")),
+        "hasToken": bool(r.get("token_enc")),
+        "tokenMasked": mask_secret(decrypt_secret(r.get("token_enc"))),
+        "lastSyncAt": _iso(r.get("last_sync_at")),
+        "lastError": r.get("last_error"),
+        "boundPipelines": r.get("bound_pipelines"),
         "createdAt": _iso(r.get("created_at")),
     }
 
@@ -377,11 +398,14 @@ def pipeline(r: dict) -> dict:
         "description": r.get("description"),
         "stages": r.get("stages") or [],
         "trigger": r.get("trigger"),
+        "jenkinsConnectionId": _s(r.get("jenkins_connection_id")),
+        "jenkinsJob": r.get("jenkins_job"),
         "createdAt": _iso(r.get("created_at")),
     }
 
 
 def pipeline_run(r: dict) -> dict:
+    jenkins_build_number = r.get("jenkins_build_number")
     return {
         "id": _s(r["id"]),
         "pipelineId": _s(r.get("pipeline_id")),
@@ -390,7 +414,9 @@ def pipeline_run(r: dict) -> dict:
         "status": r.get("status"),
         "stages": r.get("stages") or [],
         "log": r.get("log"),
-        "simulated": SIMULATED,
+        "simulated": SIMULATED and not jenkins_build_number,
+        "jenkinsBuildNumber": jenkins_build_number,
+        "jenkinsBuildUrl": r.get("jenkins_build_url"),
         "startedAt": _iso(r.get("started_at")),
         "endedAt": _iso(r.get("ended_at")),
     }

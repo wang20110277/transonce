@@ -5,13 +5,13 @@
 import type { ElementType } from "react";
 import {
   LayoutDashboard, FolderKanban, CalendarClock, FileText, ListChecks, TestTube2,
-  Package, Workflow, Rocket, Server, Activity, Bell, BellRing, Bot, Users, GitBranch,
+  Package, Workflow, Rocket, Server, Activity, Bell, BellRing, Bot, Users, GitBranch, Blocks,
 } from "lucide-react";
 
 export type ViewId =
   | "dashboard" | "projects" | "meetings" | "requirements" | "development" | "local"
   | "testing" | "repos" | "artifacts" | "pipelines" | "deployment" | "environments"
-  | "monitoring" | "alerts" | "alert-settings" | "agents" | "team";
+  | "monitoring" | "alerts" | "alert-settings" | "integrations" | "agents" | "team";
 
 export const NAV: { group: string; items: { id: ViewId; label: string; icon: ElementType; perm: string }[] }[] = [
   { group: "总览", items: [{ id: "dashboard", label: "工作台", icon: LayoutDashboard, perm: "dashboard" }] },
@@ -49,6 +49,7 @@ export const NAV: { group: string; items: { id: ViewId; label: string; icon: Ele
   {
     group: "配置",
     items: [
+      { id: "integrations", label: "集成配置", icon: Blocks, perm: "integrations" },
       { id: "environments", label: "环境配置", icon: Server, perm: "environments" },
       { id: "alert-settings", label: "告警配置", icon: BellRing, perm: "alert.channel.manage" },
     ],
@@ -66,6 +67,6 @@ export const TITLES: Record<ViewId, string> = {
   dashboard: "工作台", projects: "项目管理", meetings: "沟通管理", requirements: "需求管理",
   development: "研发管理", local: "本地工作台", testing: "测试管理", repos: "代码管理", artifacts: "制品管理",
   pipelines: "持续集成", deployment: "部署管理", environments: "环境配置", monitoring: "运维监控",
-  alerts: "告警中心", "alert-settings": "告警配置",
+  alerts: "告警中心", "alert-settings": "告警配置", integrations: "集成配置",
   agents: "智能体", team: "团队管理",
 };

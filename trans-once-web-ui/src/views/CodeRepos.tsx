@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  GitBranch, Gitlab, Plus, Pencil, Trash2, Loader2, RefreshCw, ShieldAlert,
+  GitBranch, Gitlab, Trash2, Loader2, RefreshCw,
   ExternalLink, Search, Check, X, KeyRound,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
@@ -28,8 +28,6 @@ export function CodeRepos() {
   const myRepoRequests = useWorkspace((s) => s.myRepoRequests);
   const [search, setSearch] = useState("");
   const [connFilter, setConnFilter] = useState("all");
-  const [creating, setCreating] = useState(false);
-  const [editing, setEditing] = useState<GitlabConnection | null>(null);
   const [applying, setApplying] = useState<GitRepo | null>(null);
   const [detail, setDetail] = useState<GitRepo | null>(null);
   const [syncing, setSyncing] = useState<string | null>(null);
@@ -38,9 +36,10 @@ export function CodeRepos() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const tid = tenant.tenant.id;
-  const manage = can("repo.manage");
   const canApprove = can("repo.approve");
   const pending = repoRequests.filter((r) => r.status === "pending");
+  // 连接的增删改在「集成配置」页统一管理；这里只做同步与浏览。
+  const activeConn = connections.find((c) => c.isActive) ?? connections[0];
 
   const openDetail = async (repo: GitRepo) => {
     setError(null);
@@ -51,28 +50,19 @@ export function CodeRepos() {
     }
   };
 
-  const sync = async (conn: GitlabConnection) => {
-    setSyncing(conn.id);
+  const syncActive = async () => {
+    if (!activeConn) return;
+    setSyncing(activeConn.id);
     setError(null);
     setNotice(null);
     try {
-      const res = await api.coderepos.syncConnection(tid, conn.id);
+      const res = await api.coderepos.syncConnection(tid, activeConn.id);
       setNotice(`已从 GitLab 同步 ${res.count} 个代码库`);
       await refreshWorkspace();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSyncing(null);
-    }
-  };
-
-  const removeConnection = async (conn: GitlabConnection) => {
-    if (!confirm(`删除连接「${conn.name}」？已同步的代码库与权限记录会一并删除。`)) return;
-    try {
-      await api.coderepos.removeConnection(tid, conn.id);
-      await refreshWorkspace();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -119,11 +109,10 @@ export function CodeRepos() {
     <div className="space-y-5">
       <PageHeader
         title="代码管理"
-        description="关联团队 GitLab，浏览全部代码库，按角色（访客/报告者/开发者/管理员）申请权限，由管理员审批并记录审计日志。"
+        description="浏览团队 GitLab 的全部代码库，按角色（访客/报告者/开发者/管理员）申请权限，由管理员审批并记录审计日志。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => refreshWorkspace()}><RefreshCw className="w-4 h-4 mr-2" /> 刷新</Button>
-            {manage && <Button size="sm" onClick={() => setCreating(true)}><Plus className="w-4 h-4 mr-2" /> 关联 GitLab</Button>}
           </>
         }
       />
@@ -131,65 +120,42 @@ export function CodeRepos() {
       {error && <div className="text-sm text-destructive bg-destructive/10 rounded-lg px-4 py-2">{error}</div>}
       {notice && <div className="text-sm text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 rounded-lg px-4 py-2">{notice}</div>}
 
-      <div className="rounded-lg border bg-blue-50/60 dark:bg-blue-950/20 border-blue-200 dark:border-blue-900 p-3 flex gap-2 text-xs text-blue-800 dark:text-blue-300">
-        <ShieldAlert className="w-4 h-4 shrink-0" />
-        <p>
-          访问令牌加密存储，接口只返回掩码。审批通过后平台会记录授权并提示仓库管理员在 GitLab 中开通对应角色。
-        </p>
-      </div>
-
-      {/* GitLab 连接 */}
-      <section className="space-y-2">
-        <h2 className="text-sm font-semibold text-muted-foreground">GitLab 连接</h2>
-        {!connections.length ? (
-          <EmptyState
-            icon={Gitlab}
-            title="还没有关联 GitLab"
-            description={manage ? "关联后可同步浏览该 GitLab 下的所有代码库。" : "请联系租户管理员或 DevOps 关联团队的 GitLab。"}
-            action={manage ? <Button size="sm" className="mt-2" onClick={() => setCreating(true)}><Plus className="w-4 h-4 mr-2" /> 关联 GitLab</Button> : undefined}
-          />
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {connections.map((conn) => (
-              <Card key={conn.id} className="p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex gap-3 min-w-0">
-                    <div className="w-9 h-9 rounded-xl bg-orange-500/10 text-orange-600 flex items-center justify-center shrink-0">
-                      <Gitlab className="w-4.5 h-4.5" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-semibold flex items-center gap-2 truncate">
-                        {conn.name}
-                        {conn.status === "error" && <Pill tone="rose">异常</Pill>}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground truncate mt-0.5">
-                        {conn.baseUrl}{conn.account ? ` · 令牌身份 ${conn.account}` : ""}
-                      </p>
-                    </div>
-                  </div>
-                  {manage && (
-                    <div className="flex gap-1 shrink-0">
-                      <Button variant="ghost" size="icon" className="h-8 w-8" disabled={syncing === conn.id} title="同步代码库" onClick={() => sync(conn)}>
-                        {syncing === conn.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                      </Button>
-                      <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setEditing(conn)}><Pencil className="w-4 h-4" /></Button>
-                      <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => removeConnection(conn)}><Trash2 className="w-4 h-4" /></Button>
-                    </div>
-                  )}
-                </div>
-                <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <Pill tone="gray">{conn.repoCount ?? 0} 个代码库</Pill>
-                  <Pill tone="gray"><KeyRound className="w-3 h-3 mr-1 inline" />{conn.hasToken ? `令牌 ${conn.tokenMasked}` : "未配置令牌"}</Pill>
-                  <span className="text-muted-foreground">上次同步 {conn.lastSyncAt ? timeAgo(conn.lastSyncAt) : "从未"}</span>
-                </div>
-                {conn.status === "error" && conn.lastError && (
-                  <p className="mt-2 text-[11px] text-destructive truncate" title={conn.lastError}>{conn.lastError}</p>
-                )}
-              </Card>
-            ))}
-          </div>
-        )}
-      </section>
+      {/* GitLab 连接状态条（管理入口在集成配置页，这里只留同步动作） */}
+      {activeConn ? (
+        <div className="rounded-lg border bg-card px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <Gitlab className="w-4 h-4 text-orange-600 shrink-0" />
+          <span className="text-sm font-medium">{activeConn.name}</span>
+          {activeConn.status === "error" ? (
+            <Pill tone="rose">连接异常</Pill>
+          ) : (
+            <Pill tone="green">激活中</Pill>
+          )}
+          <span className="text-xs text-muted-foreground">
+            {repos.length} 个代码库 · 上次同步 {activeConn.lastSyncAt ? timeAgo(activeConn.lastSyncAt) : "从未"}
+          </span>
+          {activeConn.status === "error" && activeConn.lastError && (
+            <span className="text-[11px] text-destructive truncate max-w-[240px]" title={activeConn.lastError}>{activeConn.lastError}</span>
+          )}
+          <span className="ml-auto flex items-center gap-2">
+            {connections.length > 1 && (
+              <span className="text-[11px] text-muted-foreground">
+                另有 {connections.length - 1} 条备用连接 · 在「集成配置」切换
+              </span>
+            )}
+            {canApprove && (
+              <Button variant="outline" size="sm" disabled={syncing === activeConn.id} onClick={syncActive}>
+                {syncing === activeConn.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5 mr-1.5" />}
+                同步
+              </Button>
+            )}
+          </span>
+        </div>
+      ) : (
+        <div className="rounded-lg border border-dashed px-4 py-3 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <Gitlab className="w-4 h-4" />
+          <span>还没有关联 GitLab——在「配置 → 集成配置」关联并激活后，这里即可浏览代码库。</span>
+        </div>
+      )}
 
       {/* 待审批申请 */}
       {canApprove && pending.length > 0 && (
@@ -248,7 +214,7 @@ export function CodeRepos() {
           <EmptyState
             icon={GitBranch}
             title="暂无代码库"
-            description={manage ? "在连接卡片上点击同步，拉取 GitLab 下的代码库。" : "管理员尚未同步代码库。"}
+            description={canApprove ? "在连接卡片上点击同步，拉取 GitLab 下的代码库。" : "管理员尚未同步代码库。"}
           />
         ) : !visible.length ? (
           <EmptyState icon={Search} title="没有匹配的代码库" description="换个关键字试试。" />
@@ -319,13 +285,6 @@ export function CodeRepos() {
         </section>
       )}
 
-      {(creating || editing) && (
-        <ConnectionModal
-          conn={editing}
-          onClose={() => { setCreating(false); setEditing(null); }}
-          onSaved={async () => { setCreating(false); setEditing(null); await refreshWorkspace(); }}
-        />
-      )}
       {applying && (
         <ApplyModal repo={applying} onClose={() => setApplying(null)} onSaved={async () => { setApplying(null); await refreshWorkspace(); }} />
       )}
@@ -394,73 +353,6 @@ function RepoDetail({
         )}
       </div>
     </div>
-  );
-}
-
-function ConnectionModal({ conn, onClose, onSaved }: { conn: GitlabConnection | null; onClose: () => void; onSaved: () => Promise<void> }) {
-  const tenant = useSession((s) => s.currentTenant)!;
-  const [form, setForm] = useState({
-    name: conn?.name ?? "",
-    baseUrl: conn?.baseUrl ?? "",
-    token: "",
-    insecureTls: conn?.insecureTls ?? false,
-  });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const body = {
-        name: form.name,
-        baseUrl: form.baseUrl,
-        insecureTls: form.insecureTls,
-      };
-      if (conn) await api.coderepos.updateConnection(tenant.tenant.id, conn.id, { ...body, token: form.token || undefined });
-      else await api.coderepos.createConnection(tenant.tenant.id, { ...body, token: form.token });
-      await onSaved();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal title={conn ? `编辑连接：${conn.name}` : "关联 GitLab"} onClose={onClose} wide>
-      <div className="space-y-3">
-        <div>
-          <label className="text-sm font-medium">连接名称</label>
-          <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className="mt-1.5" placeholder="例如：公司 GitLab" />
-        </div>
-        <div>
-          <label className="text-sm font-medium">GitLab 地址</label>
-          <Input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} className="mt-1.5" placeholder="https://gitlab.example.com" />
-        </div>
-        <div>
-          <label className="text-sm font-medium">
-            访问令牌 <span className="text-muted-foreground font-normal">（建议只读 read_api 权限）</span>
-          </label>
-          <Input type="password" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} className="mt-1.5"
-            placeholder={conn ? `当前 ${conn.tokenMasked ?? "未配置"}，留空保持不变` : "加密存储，接口只返回掩码"} />
-        </div>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input type="checkbox" checked={form.insecureTls} onChange={(e) => setForm({ ...form, insecureTls: e.target.checked })} className="accent-primary" />
-          自签名 / IP 证书（跳过 TLS 校验，仅影响对该地址的出站请求）
-        </label>
-        <p className="text-[11px] text-muted-foreground">
-          保存时会调用 GitLab <code>/user</code> 接口验证地址与令牌，同步时拉取该账号可见的代码库列表。
-        </p>
-        {error && <p className="text-sm text-destructive">{error}</p>}
-        <div className="flex justify-end gap-2 border-t pt-3">
-          <Button variant="ghost" onClick={onClose}>取消</Button>
-          <Button onClick={save} disabled={busy || !form.name.trim() || !form.baseUrl.trim() || (!conn && !form.token.trim())}>
-            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : "保存并测试"}
-          </Button>
-        </div>
-      </div>
-    </Modal>
   );
 }
 

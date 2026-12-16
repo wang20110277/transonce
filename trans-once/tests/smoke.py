@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -625,6 +626,394 @@ def _summary() -> int:
     return 0
 
 
+class _FakeJenkinsHandler(BaseHTTPRequestHandler):
+    """Minimal Jenkins REST stand-in: whoAmI auth, job listing, crumb, queue,
+    build trigger + polling. Builds flip to SUCCESS after two polls so the
+    platform's poll loop observes running → succeeded."""
+
+    USERNAME = "smoke-ci"
+    TOKEN = "smoke-ci-token"
+    _queue_seq = 0
+    _build_seq = 0
+    # build_number -> {"polls": n, "result": None | "SUCCESS"}
+    _builds: dict[int, dict] = {}
+    _build_log = "Started by user smoke-ci\n+ npm ci\n+ npm test\n2 tests passed\nFinished: SUCCESS\n"
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def _json(self, obj, status = 200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        expected = "Basic " + base64.b64encode(
+            f"{self.USERNAME}:{self.TOKEN}".encode()).decode()
+        return self.headers.get("Authorization") == expected
+
+    def do_GET(self) -> None:  # noqa: N802
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/whoAmI/api/json":
+            if not self._authorized():
+                self._json({"authenticated": False}, 401)
+                return
+            self._json({"name": self.USERNAME, "authenticated": True})
+            return
+        if url.path == "/api/json":
+            if not self._authorized():
+                self._json({"error": "unauthorized"}, 401)
+                return
+            if "tree=jobs" in (url.query or ""):
+                self._json({"jobs": [
+                    {"name": "retail-web-build", "color": "blue", "url": f"{self._base}/job/retail-web-build/"},
+                    {"name": "retail-api-build", "color": "notbuilt", "url": f"{self._base}/job/retail-api-build/"},
+                    {"name": "folder", "jobs": [
+                        {"name": "nested-job", "color": "blue", "url": f"{self._base}/job/folder/job/nested-job/"},
+                    ]},
+                ]})
+            else:
+                self._json({"url": self._base})
+            return
+        # job 概要（lastBuild 树查询）：job/{name}/api/json
+        m = re.match(r"^/job/([^/]+)/api/json$", url.path)
+        if m:
+            job_name = m.group(1)
+            builds = [b for b in self._builds if b > 0]
+            if job_name not in ("retail-web-build", "retail-api-build", "folder/nested-job"):
+                self._json({}, 404)
+                return
+            last = max(builds) if builds else None
+            self._json({
+                "name": job_name,
+                "url": f"{self._base}/job/{job_name}/",
+                "lastBuild": (
+                    {"number": last, "building": self._builds[last]["result"] is None,
+                     "result": self._builds[last]["result"],
+                     "url": f"{self._base}/job/{job_name}/{last}/",
+                     "timestamp": int(time.time() * 1000) - 2000, "duration": 1200}
+                    if last is not None else None
+                ),
+            })
+            return
+        if url.path == "/crumbIssuer/api/json":
+            self._json({"crumb": "smoke-crumb", "crumbRequestField": "Jenkins-Crumb"})
+            return
+        m = re.match(r"^/queue/item/(\d+)/api/json$", url.path)
+        if m:
+            number = int(m.group(1))
+            build = self._queue_to_build.get(number)
+            if build is None:
+                self._json({}, 404)
+                return
+            self._json({"why": None, "executable": {
+                "number": build, "url": f"{self._base}/job/retail-web-build/{build}/",
+            }})
+            return
+        m = re.match(r"^/job/([^/]+)/(\d+)/api/json$", url.path)
+        if m:
+            build_number = int(m.group(2))
+            info = self._builds.get(build_number)
+            if info is None:
+                self._json({}, 404)
+                return
+            # 每次被轮询计一票；第 3 票起置 SUCCESS，让平台的轮询观察到 running→succeeded。
+            if info["result"] is None:
+                info["polls"] += 1
+                if info["polls"] >= 3:
+                    info["result"] = "SUCCESS"
+            self._json({
+                "number": build_number,
+                "building": info["result"] is None,
+                "result": info["result"],
+                "duration": 1200,
+                "url": f"{self._base}/job/retail-web-build/{build_number}/",
+                "timestamp": int(time.time() * 1000) - 2000,
+            })
+            return
+        m = re.match(r"^/job/([^/]+)/(\d+)/consoleText$", url.path)
+        if m:
+            build_number = int(m.group(2))
+            if build_number not in self._builds:
+                self.send_error(404)
+                return
+            body = self._build_log.encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/plain")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self._json({"error": "not_found"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        url = urllib.parse.urlsplit(self.path)
+        if not self._authorized():
+            self._json({"error": "unauthorized"}, 401)
+            return
+        if url.path == "/job/retail-web-build/build":
+            type(self)._queue_seq += 1
+            queue_number = type(self)._queue_seq
+            type(self)._build_seq += 1
+            build_number = type(self)._build_seq
+            self._queue_to_build[queue_number] = build_number
+            # 前两次轮询 building=true，第三次给 SUCCESS。
+            type(self)._builds[build_number] = {"polls": 0, "result": None}
+            self.send_response(201)
+            self.send_header("location", f"{self._base}/queue/item/{queue_number}/")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        if url.path == "/job/retail-web-build/buildWithParameters":
+            self._params_seen.append(urllib.parse.parse_qs(url.query))
+            type(self)._queue_seq += 1
+            queue_number = type(self)._queue_seq
+            type(self)._build_seq += 1
+            build_number = type(self)._build_seq
+            self._queue_to_build[queue_number] = build_number
+            type(self)._builds[build_number] = {"polls": 0, "result": None}
+            self.send_response(201)
+            self.send_header("location", f"{self._base}/queue/item/{queue_number}/")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        self._json({"error": "not_found"}, 404)
+
+    @property
+    def _base(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    # 进度推进：每次构建详情被查询时计一次 poll，第三次置 SUCCESS。
+    # 由 do_GET 的 build 分支在返回前调用 _advance。
+    _queue_to_build: dict[int, int] = {}
+    _params_seen: list[list[tuple[str, list[str]]]] = []
+
+
+def _start_fake_jenkins() -> str:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeJenkinsHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+def section_jenkins_ci(tenant_id: str, admin: dict, product_token: str) -> None:
+    """Jenkins 集成全链路：连接校验 → 任务列表 → 绑定流水线 → 真实触发 →
+    轮询到终态 → run 记录带构建号/日志 → 权限与解绑。"""
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+    fake_url = _start_fake_jenkins()
+
+    print("\n[jenkins ci]")
+    # 产品负责人没有 ci.manage → 创建连接必须被拒。
+    status, _ = call(
+        "POST", f"{base}/jenkins/connections",
+        {"name": "x", "baseUrl": fake_url, "username": "u", "token": "t"},
+        token=product_token, expect=None,
+    )
+    check("product cannot link jenkins", status == 403, f"status {status}")
+
+    _, conn = call(
+        "POST", f"{base}/jenkins/connections",
+        {"name": "冒烟 Jenkins", "baseUrl": fake_url,
+         "username": _FakeJenkinsHandler.USERNAME, "token": _FakeJenkinsHandler.TOKEN},
+        token=admin_token,
+    )
+    check("jenkins connection created", bool(conn.get("id")))
+    check("jenkins connection account resolved", conn.get("account") == _FakeJenkinsHandler.USERNAME)
+    check("jenkins token masked", "••" in str(conn.get("tokenMasked") or "") and "smoke-ci-token" not in str(conn.get("tokenMasked")))
+
+    # 错误凭据在保存前就被拦下（400，不落库）。
+    status, _ = call(
+        "POST", f"{base}/jenkins/connections",
+        {"name": "坏凭据", "baseUrl": fake_url, "username": "u", "token": "bad"},
+        token=admin_token, expect=None,
+    )
+    check("bad credentials rejected", status == 400, f"status {status}")
+
+    _, jobs = call("GET", f"{base}/jenkins/connections/{conn['id']}/jobs", token=admin_token)
+    names = [j["name"] for j in jobs["jobs"]]
+    check("jenkins jobs listed", "retail-web-build" in names, f"jobs {names}")
+    check("folder jobs flattened", "folder/nested-job" in names, f"jobs {names}")
+
+    # 建流水线并绑定 job。
+    _, pipeline = call(
+        "POST", f"{base}/pipelines",
+        {"name": "冒烟 Jenkins 流水线", "stages": [{"name": "构建", "command": "npm ci"}]},
+        token=admin_token,
+    )
+    _, bound = call(
+        "PUT", f"{base}/pipelines/{pipeline['id']}/jenkins",
+        {"connectionId": conn["id"], "job": "retail-web-build"}, token=admin_token,
+    )
+    check("pipeline bound to jenkins job", bound.get("jenkinsJob") == "retail-web-build")
+    check("bound pipeline carries connection", str(bound.get("jenkinsConnectionId")) == str(conn["id"]))
+
+    # 绑定不存在的 job 被拒。
+    status, _ = call(
+        "PUT", f"{base}/pipelines/{pipeline['id']}/jenkins",
+        {"connectionId": conn["id"], "job": "no-such-job"}, token=admin_token, expect=None,
+    )
+    check("binding unknown job rejected", status == 400, f"status {status}")
+
+    # 真实触发：run 会轮询到 SUCCESS（fake 在三次 poll 后置 SUCCESS）。
+    _, run = call(
+        "POST", f"{base}/pipelines/{pipeline['id']}/run", {}, token=admin_token,
+    )
+    check("jenkins run succeeded", run.get("status") == "succeeded", f"status {run.get('status')}")
+    check("jenkins run carries build number", bool(run.get("jenkinsBuildNumber")))
+    check("jenkins run carries build url", "job/retail-web-build" in str(run.get("jenkinsBuildUrl")))
+    check("jenkins run not simulated", run.get("simulated") is False)
+    stage_names = [s.get("name") for s in run.get("stages") or []]
+    check("jenkins run has trigger stage", "触发 Jenkins 构建" in stage_names, f"stages {stage_names}")
+    check("jenkins run log contains console output", "npm test" in str(run.get("log") or ""))
+
+    # last-build 概要。
+    _, last = call("GET", f"{base}/pipelines/{pipeline['id']}/jenkins/last-build", token=admin_token)
+    check("pipeline last build exposes job", last.get("job") == "retail-web-build")
+    check("pipeline last build has number", bool((last.get("lastBuild") or {}).get("number")))
+
+    # 解绑后回到模拟执行。
+    _, unbound = call(
+        "PUT", f"{base}/pipelines/{pipeline['id']}/jenkins",
+        {"connectionId": None, "job": None}, token=admin_token,
+    )
+    check("pipeline unbound", not unbound.get("jenkinsJob"))
+    _, sim_run = call("POST", f"{base}/pipelines/{pipeline['id']}/run", {}, token=admin_token)
+    check("unbound pipeline runs simulated", sim_run.get("simulated") is not False)
+
+    # 清理：删除流水线与连接。
+    call("DELETE", f"{base}/pipelines/{pipeline['id']}", token=admin_token)
+    call("DELETE", f"{base}/jenkins/connections/{conn['id']}", token=admin_token)
+    _, conns = call("GET", f"{base}/jenkins/connections", token=admin_token)
+    check("jenkins connection removed", not any(c["id"] == conn["id"] for c in conns))
+
+
+def section_integrations(tenant_id: str, admin: dict, product_token: str) -> None:
+    """统一集成配置：汇总视图、激活切换（同类型互斥）、MinIO 端点落库与
+    storage 运行时改读 DB、无 DB 配置时回退 .env。"""
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+    fake_gitlab = _start_fake_gitlab()
+    fake_jenkins = _start_fake_jenkins()
+
+    print("\n[integrations]")
+    # 非管理员（产品负责人，无 integrations 菜单）拿不到汇总视图。
+    status, _ = call("GET", f"{base}/integrations", token=product_token, expect=None)
+    check("integrations view needs menu permission", status == 403, f"status {status}")
+
+    _, summary = call("GET", f"{base}/integrations", token=admin_token)
+    check("integrations summary has gitlab list", isinstance(summary.get("gitlab"), list))
+    check("integrations summary has jenkins list", isinstance(summary.get("jenkins"), list))
+    check("integrations summary exposes canManage", isinstance(summary.get("canManage"), dict))
+    check("integrations storage visible to super admin", summary.get("storage") is not None)
+
+    # GitLab 第二条连接 + 激活切换（互斥）。
+    gitlab_before = summary["gitlab"]
+    check("existing gitlab connection auto-activated by migration",
+          any(c.get("isActive") for c in gitlab_before) or not gitlab_before,
+          f"gitlab {[(c['name'], c.get('isActive')) for c in gitlab_before]}")
+    _, second = call(
+        "POST", f"{base}/integrations/gitlab/connections",
+        {"name": "冒烟集成 GitLab 二号", "baseUrl": fake_gitlab, "token": "smoke-token"},
+        token=admin_token,
+    )
+    check("second gitlab connection created", bool(second.get("id")))
+    check("second connection not active while first is",
+          second.get("isActive") is False, f"isActive={second.get('isActive')}")
+    _, activated = call(
+        "POST", f"{base}/integrations/gitlab/connections/{second['id']}/activate", {},
+        token=admin_token,
+    )
+    check("activation returns active connection", activated.get("isActive") is True)
+    _, summary2 = call("GET", f"{base}/integrations", token=admin_token)
+    active_gitlab = [c for c in summary2["gitlab"] if c.get("isActive")]
+    check("exactly one active gitlab connection", len(active_gitlab) == 1 and active_gitlab[0]["id"] == second["id"],
+          f"active={[c['name'] for c in active_gitlab]}")
+
+    # Jenkins 首条经集成页创建即自动激活。
+    _, jconn = call(
+        "POST", f"{base}/integrations/jenkins/connections",
+        {"name": "冒烟集成 Jenkins", "baseUrl": fake_jenkins,
+         "username": _FakeJenkinsHandler.USERNAME, "token": _FakeJenkinsHandler.TOKEN},
+        token=admin_token,
+    )
+    check("jenkins connection via integrations auto-activated", jconn.get("isActive") is True,
+          f"isActive={jconn.get('isActive')}")
+
+    # 存储端点：普通成员 403（平台级超管操作）。
+    status_member, _ = call(
+        "POST", f"{base}/integrations/storage/endpoints",
+        {"name": "x", "endpoint": "127.0.0.1:9", "accessKey": "a", "secretKey": "b", "bucket": "t"},
+        token=product_token, expect=None,
+    )
+    check("product cannot configure storage", status_member == 403, f"status {status_member}")
+
+    # 建两个端点：一个本地 docker（不可达也无妨，落库校验只查字段），一个远程占位。
+    _, ep1 = call(
+        "POST", f"{base}/integrations/storage/endpoints",
+        {"name": "冒烟本地 MinIO", "endpoint": "127.0.0.1:9000",
+         "accessKey": "minioadmin", "secretKey": "minioadmin123", "bucket": "transonce"},
+        token=admin_token,
+    )
+    check("storage endpoint created", bool(ep1.get("id")))
+    check("first endpoint auto-activated", ep1.get("isActive") is True, f"isActive={ep1.get('isActive')}")
+    check("storage secret masked", "••" in str(ep1.get("secretKeyMasked") or ""))
+
+    _, ep2 = call(
+        "POST", f"{base}/integrations/storage/endpoints",
+        {"name": "冒烟备用 MinIO", "endpoint": "127.0.0.1:9001",
+         "accessKey": "minioadmin", "secretKey": "minioadmin123", "bucket": "transonce"},
+        token=admin_token,
+    )
+    check("second endpoint not active", ep2.get("isActive") is False)
+
+    # 激活 ep2（127.0.0.1:9001 无服务）→ storage 运行时改读 DB：制品上传应报存储不可用。
+    _, act2 = call("POST", f"{base}/integrations/storage/endpoints/{ep2['id']}/activate", {}, token=admin_token)
+    check("second storage endpoint activated", act2.get("isActive") is True)
+    status, _ = _multipart_upload(
+        f"{base}/artifacts/upload", admin_token, "冒烟集成占位.txt", b"placeholder", "v0.0.1",
+    )
+    check("artifact upload fails against dead active endpoint", status in (500, 502, 413),
+          f"status {status}")
+    # 激活回 ep1（本机 docker minio，env 同款地址），上传恢复。
+    call("POST", f"{base}/integrations/storage/endpoints/{ep1['id']}/activate", {}, token=admin_token)
+    status, up = _multipart_upload(
+        f"{base}/artifacts/upload", admin_token, "冒烟集成恢复.txt", b"recovered", "v0.0.1",
+    )
+    check("artifact upload recovers after re-activation", status == 200, f"status {status}")
+    if status == 200 and isinstance(up, dict) and up.get("id"):
+        call("DELETE", f"{base}/artifacts/{up['id']}", token=admin_token)
+
+    # 修改端点（留空 secret 保留原密钥）。
+    _, updated = call(
+        "PUT", f"{base}/integrations/storage/endpoints/{ep2['id']}",
+        {"name": "冒烟备用 MinIO 改名"}, token=admin_token,
+    )
+    check("storage endpoint updated", updated.get("name") == "冒烟备用 MinIO 改名")
+    check("secret kept when omitted", updated.get("hasSecretKey") is True)
+
+    # 删除所有冒烟端点 → storage 回退 env（删除激活端点时自动补位/清空）。
+    call("DELETE", f"{base}/integrations/storage/endpoints/{ep2['id']}", token=admin_token)
+    call("DELETE", f"{base}/integrations/storage/endpoints/{ep1['id']}", token=admin_token)
+    _, summary3 = call("GET", f"{base}/integrations", token=admin_token)
+    storage3 = summary3.get("storage") or {}
+    check("storage endpoints cleaned", not (storage3.get("endpoints") or []))
+    check("env fallback in use after cleanup", (storage3.get("envFallback") or {}).get("inUse") is True)
+
+    # 清理：删掉冒烟连接（激活的删掉后另一条自动补位激活）。
+    call("DELETE", f"{base}/integrations/gitlab/connections/{second['id']}", token=admin_token)
+    call("DELETE", f"{base}/integrations/jenkins/connections/{jconn['id']}", token=admin_token)
+    _, summary4 = call("GET", f"{base}/integrations", token=admin_token)
+    gitlab4 = summary4["gitlab"]
+    if gitlab4:
+        check("gitlab activation refilled after delete", any(c.get("isActive") for c in gitlab4),
+              f"gitlab {[(c['name'], c.get('isActive')) for c in gitlab4]}")
+    check("jenkins test connection removed",
+          not any(c["id"] == jconn["id"] for c in summary4["jenkins"]))
+
+
 def ensure_alert_viewer(tenant_id: str, admin_token: str) -> str:
     """A member whose custom role only has `alerts`: may enter issues, may not
     manage channels. Created once, like the other fixture accounts."""
@@ -1108,6 +1497,12 @@ def main() -> int:
     if only == "workspace":
         section_workspace(tenant_id, admin, product_token)
         return _summary()
+    if only == "jenkins":
+        section_jenkins_ci(tenant_id, admin, product_token)
+        return _summary()
+    if only == "integrations":
+        section_integrations(tenant_id, admin, product_token)
+        return _summary()
 
     print("\n[auth & tenancy]")
     _, tenants = call("GET", "/api/tenants", token=product["token"])
@@ -1212,6 +1607,8 @@ def main() -> int:
         check("product cannot deploy to production", status == 403, f"status {status}")
 
     section_artifact_storage(tenant_id, admin, product_token)
+    section_jenkins_ci(tenant_id, admin, product_token)
+    section_integrations(tenant_id, admin, product_token)
     section_workspace(tenant_id, admin, product_token)
 
     print("\n[monitoring]")

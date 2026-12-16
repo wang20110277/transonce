@@ -36,6 +36,11 @@ AGENT_AGENTIC_TIMEOUT_MS = int(os.getenv("AGENT_AGENTIC_TIMEOUT_MS", "600000"))
 AGENT_AGENTIC_DISALLOWED_TOOLS = os.getenv("AGENT_AGENTIC_DISALLOWED_TOOLS", "")
 # Outbound GitLab API timeout for connection tests and syncs.
 GITLAB_TIMEOUT_SECONDS = int(os.getenv("GITLAB_TIMEOUT_SECONDS", "15"))
+# Outbound Jenkins API timeout for connection tests, job syncs and build polling.
+JENKINS_TIMEOUT_SECONDS = int(os.getenv("JENKINS_TIMEOUT_SECONDS", "15"))
+# 绑定 Jenkins 的流水线 run 轮询真实构建状态的最长等待秒数；超时按 running 收尾，
+# 用户可在运行历史里点「同步状态」继续跟进。
+JENKINS_RUN_MAX_WAIT_SECONDS = int(os.getenv("JENKINS_RUN_MAX_WAIT_SECONDS", "300"))
 # --- MinIO object storage (uploaded artifacts) ---------------------------
 # Endpoint accepts a full URL or host:port; the scheme decides TLS.
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
@@ -76,6 +81,7 @@ PERMISSIONS = [
     {"id": "repos", "label": "代码管理", "group": "菜单"},
     {"id": "artifacts", "label": "制品管理", "group": "菜单"},
     {"id": "pipelines", "label": "CI/CD 流水线", "group": "菜单"},
+    {"id": "integrations", "label": "集成配置", "group": "菜单"},
     {"id": "deployment", "label": "部署管理", "group": "菜单"},
     {"id": "environments", "label": "环境配置", "group": "菜单"},
     {"id": "monitoring", "label": "运维监控", "group": "菜单"},
@@ -91,6 +97,7 @@ PERMISSIONS = [
     {"id": "deploy.production", "label": "生产环境部署", "group": "敏感操作"},
     {"id": "monitor.manage", "label": "监控与告警维护", "group": "敏感操作"},
     {"id": "repo.manage", "label": "代码库连接管理（GitLab）", "group": "敏感操作"},
+    {"id": "ci.manage", "label": "Jenkins 连接管理", "group": "敏感操作"},
     {"id": "repo.approve", "label": "审批代码库权限", "group": "敏感操作"},
     {"id": "alert.channel.manage", "label": "告警通道配置", "group": "敏感操作"},
     {"id": "artifact.upload", "label": "上传制品文件", "group": "敏感操作"},
@@ -145,10 +152,10 @@ ROLE_PRESETS = [
         "name": "DevOps 工程师",
         "description": "流水线、制品、环境、部署与监控告警",
         "permissions": [
-            "dashboard", "repos", "artifacts", "pipelines", "deployment", "environments",
+            "dashboard", "repos", "artifacts", "pipelines", "integrations", "deployment", "environments",
             "monitoring", "alerts", "agents", "env.manage", "secret.read",
             "deploy.production", "monitor.manage", "repo.manage", "repo.approve",
-            "alert.channel.manage", "artifact.upload",
+            "alert.channel.manage", "artifact.upload", "ci.manage",
         ],
     },
     {

@@ -338,7 +338,39 @@ def ensure_pipeline(ctx: TenantContext, req: dict, agent: dict | None) -> dict:
     )
 
 
+def _jenkins_binding(pipeline: dict) -> tuple[dict | None, str | None]:
+    """返回 (connection, job)。连接行已删或未绑定时 (None, None)。"""
+    job = pipeline.get("jenkins_job")
+    if not job or not pipeline.get("jenkins_connection_id"):
+        return None, None
+    conn = db.fetch_one(
+        "SELECT * FROM jenkins_connections WHERE id=%s", (pipeline["jenkins_connection_id"],)
+    )
+    if not conn:
+        return None, None
+    return conn, job
+
+
+def _map_jenkins_result(result: str | None) -> str:
+    if result == "SUCCESS":
+        return "success"
+    if result in ("UNSTABLE",):
+        return "unstable"
+    if result in ("ABORTED",):
+        return "aborted"
+    return "failed"  # FAILURE 及其他异常结果
+
+
 def run_pipeline(ctx: TenantContext, pipeline: dict, artifact_id: str | None = None) -> dict:
+    binding = _jenkins_binding(pipeline)
+    if binding[0] is not None:
+        return run_pipeline_jenkins(ctx, pipeline, binding[0], binding[1], artifact_id)
+    return _run_pipeline_simulated(ctx, pipeline, artifact_id)
+
+
+def _run_pipeline_simulated(
+    ctx: TenantContext, pipeline: dict, artifact_id: str | None = None
+) -> dict:
     started = start_run(ctx, "pipeline", f"{pipeline['name']} artifact={artifact_id or '-'}")
     stages = []
     logs = []
@@ -377,6 +409,225 @@ def run_pipeline(ctx: TenantContext, pipeline: dict, artifact_id: str | None = N
     finish_run(started["run"], "succeeded" if ok else "failed", f"{len(stages)} 个阶段执行完成")
     log_activity(ctx, "pipeline.run", {"pipelineId": str(pipeline["id"]), "status": run["status"], "stages": len(stages)}, "agent", (started["agent"] or {}).get("name"), tenant_id=ctx.tenant["id"])
     return serializers.pipeline_run(run)
+
+
+def run_pipeline_jenkins(
+    ctx: TenantContext, pipeline: dict, conn: dict, job: str, artifact_id: str | None = None
+) -> dict:
+    """真实触发绑定的 Jenkins 任务并轮询到终态（超时按 running 收尾）。
+
+    run 的 stages 用两个记录段表达真实执行：
+    「触发」阶段记录排队号/构建号与构建地址；「构建」阶段由终态回填。
+    log 尾部附真实 console 日志（截断），方便前端直接展开查看。
+    """
+    import jenkins_client  # 延迟导入，与 net_guard 同思路：未用到 CI 集成时不加载
+
+    from config import JENKINS_RUN_MAX_WAIT_SECONDS
+
+    started = start_run(ctx, "pipeline", f"{pipeline['name']} → Jenkins:{job} artifact={artifact_id or '-'}")
+    base_url = conn["base_url"]
+    username = conn["username"]
+    token = decrypt_secret(conn.get("token_enc")) or ""
+    insecure = bool(conn.get("insecure_tls"))
+    trigger_t0 = time.time()
+    params: dict | None = None
+    if artifact_id:
+        params = {"ARTIFACT_ID": artifact_id, "PIPELINE": pipeline["name"]}
+    try:
+        queue_number = jenkins_client.trigger_build(base_url, username, token, job, params, insecure)
+    except jenkins_client.JenkinsError as e:
+        finish_run(started["run"], "failed", f"Jenkins 触发失败：{e}", str(e))
+        raise HTTPException(502, f"Jenkins 触发失败：{e}") from e
+
+    stages = [{
+        "name": "触发 Jenkins 构建",
+        "command": f"POST {job}/build" + ("?ARTIFACT_ID=…" if params else ""),
+        "status": "success",
+        "simulated": False,
+        "durationMs": int((time.time() - trigger_t0) * 1000),
+        "queueNumber": queue_number,
+    }]
+    logs = [f"已加入 Jenkins 构建队列（queue item {queue_number}）"]
+
+    build_number: int | None = None
+    build_url: str | None = None
+    deadline = time.monotonic() + JENKINS_RUN_MAX_WAIT_SECONDS
+    try:
+        # 阶段一：排队 → 拿到构建号（executor 分配）；超时保持 running。
+        while time.monotonic() < deadline:
+            item = jenkins_client.queue_item(base_url, username, token, queue_number, insecure)
+            if item.get("number"):
+                build_number = int(item["number"])
+                build_url = item.get("url")
+                break
+            time.sleep(1.0)
+        if build_number is None:
+            run = _finish_jenkins_run(
+                ctx, started, pipeline, artifact_id, job, None, "running", stages, logs,
+                "\n".join(logs) + "\n构建仍在排队，稍后可在运行历史点「同步状态」继续跟进。",
+                None, build_url,
+            )
+            return run
+        logs.append(f"构建 #{build_number} 已开始")
+        # 阶段二：轮询构建终态。
+        build_t0 = time.time()
+        result: str | None = None
+        building = True
+        while time.monotonic() < deadline:
+            info = jenkins_client.fetch_build(base_url, username, token, job, build_number, insecure)
+            building = bool(info.get("building"))
+            result = info.get("result")
+            if not building and result:
+                break
+            time.sleep(2.0)
+        if building or result is None:
+            run = _finish_jenkins_run(
+                ctx, started, pipeline, artifact_id, job, build_number, "running", stages, logs,
+                "\n".join(logs) + f"\n构建 #{build_number} 仍在执行，稍后可点「同步状态」继续跟进。",
+                None, build_url,
+            )
+            return run
+        status = _map_jenkins_result(result)
+        overall = "succeeded" if status == "success" else "failed"
+        stages.append({
+            "name": f"Jenkins 构建 #{build_number}",
+            "command": job,
+            "status": status,
+            "simulated": False,
+            "durationMs": int(info.get("duration") or (time.time() - build_t0) * 1000),
+            "buildUrl": build_url,
+        })
+        log_tail = ""
+        try:
+            log_tail = jenkins_client.fetch_build_log_tail(
+                base_url, username, token, job, build_number, insecure
+            )
+        except jenkins_client.JenkinsError as e:
+            log_tail = f"（拉取构建日志失败：{e}）"
+        logs.append(log_tail)
+        run = _finish_jenkins_run(
+            ctx, started, pipeline, artifact_id, job, build_number, overall, stages, logs,
+            "\n".join(logs), build_url, build_url,
+        )
+        if status == "success" and artifact_id:
+            db.execute(
+                "UPDATE artifacts SET status='released', pipeline_run_id=%s WHERE id=%s",
+                (str(run["id"]), artifact_id),
+            )
+        return run
+    except jenkins_client.JenkinsError as e:
+        finish_run(started["run"], "failed", f"Jenkins 构建跟踪失败：{e}", str(e))
+        run = _finish_jenkins_run(
+            ctx, started, pipeline, artifact_id, job, build_number, "failed", stages, logs,
+            "\n".join(logs) + f"\n跟踪构建状态失败：{e}", None, build_url,
+        )
+        return run
+
+
+def _finish_jenkins_run(
+    ctx: TenantContext,
+    started: dict,
+    pipeline: dict,
+    artifact_id: str | None,
+    job: str,
+    build_number: int | None,
+    status: str,
+    stages: list[dict],
+    logs: list[str],
+    log_text: str,
+    _unused_url: str | None,
+    build_url: str | None,
+) -> dict:
+    meta = {"jenkinsJob": job, "simulated": False}
+    if build_number:
+        meta["jenkinsBuildNumber"] = build_number
+    if build_url:
+        meta["jenkinsBuildUrl"] = build_url
+    run = db.execute_returning(
+        """INSERT INTO pipeline_runs
+           (pipeline_id, tenant_id, artifact_id, status, stages, log, triggered_by,
+            ended_at, jenkins_build_number, jenkins_build_url)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, %s, %s)
+           RETURNING *""",
+        (
+            pipeline["id"], ctx.tenant["id"], artifact_id, status, Json(stages), log_text,
+            ctx.user["id"], status != "running", build_number, build_url,
+        ),
+    )
+    # run 行外不再存 meta：build 编号/地址有列，job 名从 pipeline 行可查。
+    finish_run(
+        started["run"], status,
+        f"Jenkins {job}" + (f" #{build_number}" if build_number else "") + f" → {status}",
+    )
+    log_activity(
+        ctx, "pipeline.run",
+        {"pipelineId": str(pipeline["id"]), "status": status, "jenkinsJob": job,
+         "buildNumber": build_number, **meta},
+        "agent", (started["agent"] or {}).get("name"), tenant_id=ctx.tenant["id"],
+    )
+    return serializers.pipeline_run(run)
+
+
+def sync_pipeline_run(ctx: TenantContext, run: dict) -> dict:
+    """把 running 状态的 Jenkins run 同步到当前真实状态（前端轮询/手动刷新用）。"""
+    import jenkins_client
+
+    if run.get("status") != "running" or not run.get("jenkins_build_number"):
+        return serializers.pipeline_run(run)
+    pipeline = db.fetch_one(
+        "SELECT * FROM pipelines WHERE id=%s", (run["pipeline_id"],)
+    )
+    binding = _jenkins_binding(pipeline or {})
+    if binding[0] is None:
+        return serializers.pipeline_run(run)
+    conn, job = binding
+    build_number = run["jenkins_build_number"]
+    try:
+        info = jenkins_client.fetch_build(
+            conn["base_url"], conn["username"],
+            decrypt_secret(conn.get("token_enc")) or "", job, build_number,
+            bool(conn.get("insecure_tls")),
+        )
+    except jenkins_client.JenkinsError as e:
+        raise HTTPException(502, f"同步 Jenkins 构建状态失败：{e}") from e
+    if info.get("building") or not info.get("result"):
+        return serializers.pipeline_run(run)
+    status = _map_jenkins_result(info["result"])
+    overall = "succeeded" if status == "success" else "failed"
+    stages = list(run.get("stages") or [])
+    stages.append({
+        "name": f"Jenkins 构建 #{build_number}",
+        "command": job,
+        "status": status,
+        "simulated": False,
+        "durationMs": int(info.get("duration") or 0),
+        "buildUrl": info.get("url"),
+    })
+    log_tail = ""
+    try:
+        log_tail = jenkins_client.fetch_build_log_tail(
+            conn["base_url"], conn["username"],
+            decrypt_secret(conn.get("token_enc")) or "", job, build_number,
+            bool(conn.get("insecure_tls")),
+        )
+    except jenkins_client.JenkinsError:
+        pass  # 日志拉不到不影响状态同步
+    row = db.execute_returning(
+        """UPDATE pipeline_runs
+           SET status=%s, stages=%s, log=%s, ended_at=now() WHERE id=%s RETURNING *""",
+        (overall, Json(stages), ((run.get("log") or "") + "\n" + log_tail).strip(), run["id"]),
+    )
+    if status == "success" and run.get("artifact_id"):
+        db.execute(
+            "UPDATE artifacts SET status='released', pipeline_run_id=%s WHERE id=%s",
+            (str(run["id"]), str(run["artifact_id"])),
+        )
+    log_activity(
+        ctx, "pipeline.run_synced",
+        {"runId": str(run["id"]), "status": overall, "buildNumber": build_number},
+        tenant_id=ctx.tenant["id"],
+    )
+    return serializers.pipeline_run(row)
 
 
 # --- stage: deploy / release --------------------------------------------
@@ -596,6 +847,19 @@ def autopilot(
 # --- chat intent router --------------------------------------------------
 
 INTENTS = [
+    # delete 排最前：本地工作台聊天区直接删除文件/目录（真实落盘），
+    # 抢在 test 的英文 "test" 关键词之前匹配，否则「删除 test 目录」会
+    # 被误判为「生成测试」而索要需求。
+    ("delete", ("删除", "删掉", "移除", "清除", "delete", "remove")),
+    # gitcommit 也必须排在 code/pipeline/design 之前：「提交/推送代码」
+    # 是本地工作区的普通 git 操作（add→commit→push，与 GitPanel 同一套
+    # workspace_git），绝不能命中 code 意图自动绑需求走平台 devops 链路。
+    # 只有消息里显式带需求（「为「xx需求」提交推送」）或上下文已选需求
+    # 才进需求关联流程（见 _gitcommit_explicit_requirement）。
+    ("gitcommit", (
+        "提交并推送", "提交推送", "提交代码", "推送代码", "提交并上传", "代码提交",
+        "提交一下", "推送一下", "commit and push", "git push", "git commit",
+    )),
     ("autopilot", ("全流程", "全链路", "端到端", "一键", "autopilot", "全部跑", "自动化完成")),
     # runserver 在 writefile/prototype 之前匹配：「启动并预览/跑起来/停掉
     # 服务器」是本地工作台的 dev server 动作——接平台 workspace_dev（预览区
@@ -604,9 +868,12 @@ INTENTS = [
     ("runserver", (
         "启动并预览", "运行并预览", "启动预览", "预览项目", "跑起来", "起服务",
         "启动开发服务器", "启动dev", "启动 dev", "run server", "npm run dev",
-        "跑一下项目", "打开预览", "启动项目",
+        "跑一下项目", "打开预览", "启动项目", "本地预览", "预览效果", "本地效果",
+        "预览一下", "看下预览", "看看效果", "看效果", "预览看看", "启动服务器",
+        "起个服务", "跑下预览", "dev server", "开启预览",
         "停掉服务器", "停止服务器", "停止预览", "关掉服务器", "停止 dev", "停掉 dev",
-        "停止运行", "停掉运行", "stop server", "停止开发服务器",
+        "停止运行", "停掉运行", "stop server", "停止开发服务器", "停止服务", "停掉服务",
+        "关掉服务", "关闭服务", "关闭预览", "停掉预览", "关了服务",
     )),
     # writefile 在 prototype 之前匹配：「生成…保存/写入 xxx.md」这类话是
     # 本地工作台的文件写入动作（真实落盘），不是原型也不只是聊天。
@@ -617,7 +884,9 @@ INTENTS = [
     ("design", ("原型", "架构", "设计", "prototype", "architecture")),
     ("breakdown", ("拆解", "任务", "分解", "breakdown")),
     ("code", ("编码", "代码", "开发", "实现", "code")),
-    ("test", ("测试用例", "用例", "跑测试", "执行测试", "测试一下", "验证", "test")),
+    # 不用裸 "test" 关键词：它会误命中文件/目录名（如「删除 test 目录」
+    # 「test 目录」），把文件操作路由成生成测试。英文入口用 run test(s)。
+    ("test", ("测试用例", "用例", "跑测试", "执行测试", "测试一下", "验证", "run test", "run tests")),
     ("pipeline", ("流水线", "ci/cd", "cicd", "构建", "pipeline", "ci ")),
     ("deploy", ("部署", "上线", "发布", "下发", "deploy")),
     ("monitor", ("监控", "告警", "巡检", "健康", "monitor")),
@@ -704,6 +973,181 @@ def _handle_writefile(
         "file": name,
         "path": name,
         "sizeBytes": len(content.encode("utf-8")),
+    }
+
+
+def _delete_target(message: str) -> str:
+    """从消息中提取待删除的目标路径（相对工作区根或对话工作目录）。
+
+    支持「删除 test 目录 / 删掉 src/old.py / 移除 `a b.md`」等说法：
+    引号/反引号包裹优先，否则取动词后第一个连续非空白段（允许
+    / - _ . 中文 字母数字）。找不到抛 ValueError。"""
+    import re
+
+    m = re.search(
+        r"(?:删除|删掉|移除|清除|delete|remove)\s*[`「『\"']"
+        r"([^`」』\"']+)"
+        r"[`」』\"']",
+        message,
+    )
+    if m:
+        name = m.group(1).strip()
+        if name:
+            return name
+    m = re.search(
+        r"(?:删除|删掉|移除|清除|delete|remove)\s+([^\s，。！？、,;]+)",
+        message,
+    )
+    if m:
+        name = m.group(1).strip()
+        if name:
+            return name
+    raise ValueError("请指明要删除的文件或目录名，例如：删除 test 目录、删除 readme.md")
+
+
+def _handle_delete(
+    ctx: TenantContext, message: str, workdir: str = "",
+) -> tuple[str, dict]:
+    """delete 意图：删除对话工作目录（或沙箱工作区）内的文件/目录，真实落盘。
+
+    校验不过抛 ValueError，由 handle_chat 外层降级为文本回复（删除属
+    本地迭代的一部分，工作区有 git 可回退，无需像 deploy 那样二次确认）。"""
+    name = _delete_target(message)
+    root = _proto_root(ctx, workdir)
+    workspace_fs.delete_entry(root, name)  # 内部做越界/根不可删/条目存在校验
+
+    log_activity(ctx, "workspace.entry_deleted", {"path": name})
+    display = name.split("/")[-1]
+    reply = f"已删除 `{name}`——右侧工作台立即可见（本地工作区有 git，误删可回退）。"
+    return reply, {"kind": "delete", "path": name, "name": display}
+
+
+# gitcommit 的提交说明提取：引号/「」包裹优先，否则用消息本身（截断）。
+def _gitcommit_message(message: str) -> str:
+    import re
+
+    m = re.search(r"[`「『\"‘]([^`」』\"’]+)[`」』\"’]", message)
+    if m and m.group(1).strip():
+        return m.group(1).strip()[:120]
+    # 去掉指令词后用原文当说明（git 侧还有 120 字符截断）。
+    cleaned = re.sub(r"^(请|帮我|麻烦)?(把|将)?", "", message.strip())
+    return (cleaned or message).strip()[:120]
+
+
+def _gitcommit_explicit_requirement(
+    ctx: TenantContext, message: str, context: dict
+) -> dict | None:
+    """「提交推送」是否显式关联了需求——只有两种算显式：
+
+    1. context.requirementId（点选卡片/需求页进入对话携带）；
+    2. 消息原文里含某条需求的完整标题（用户点名）。
+    其余（多条需求都不沾边、或消息压根没提需求）一律返回 None——
+    走普通 git 提交推送，绝不自动绑最近创建的需求。"""
+    req_id = (context or {}).get("requirementId")
+    if req_id:
+        row = db.fetch_one(
+            "SELECT * FROM requirements WHERE id=%s AND tenant_id=%s",
+            (req_id, ctx.tenant["id"]),
+        )
+        if row:
+            return row
+    rows = db.fetch_all(
+        "SELECT * FROM requirements WHERE tenant_id=%s ORDER BY created_at DESC LIMIT 20",
+        (ctx.tenant["id"],),
+    )
+    for r in rows:
+        if r["title"] and r["title"] in message:
+            return r
+    return None  # 非显式：普通 git，不弹需求选择、不自动关联
+
+
+def _chat_git_snapshot(ctx: TenantContext, workdir: str | None) -> dict | None:
+    """chat 分支执行前的 git 状态快照（entries + letters）。
+
+    非仓库 / 无 git / workdir 未锚定 → None（后续对比退化为无变更）。
+    锚定复用 _proto_root 同款规则：白名单内的本地目录优先，否则沙箱根。"""
+    import workspace_git
+
+    try:
+        root = _proto_root(ctx, workdir or "")
+    except Exception:  # noqa: BLE001 — 目录锚定失败：无快照可比
+        return None
+    status = workspace_git.git_status(root)
+    if status.get("branch") is None:
+        return None
+    return status
+
+
+def _chat_git_diff_entries(before: dict | None, after: dict | None) -> list[dict]:
+    """对比前后快照，返回本轮新增/变化的文件条目 [{path, status}]。
+
+    after 为 None（执行中变非仓库等罕见情形）按无变更处理。"""
+    if not before or not after:
+        return []
+    b_entries, a_entries = before.get("entries") or {}, after.get("entries") or {}
+    changed = []
+    for path, status in a_entries.items():
+        if b_entries.get(path) != status:
+            changed.append({"path": path, "status": status})
+    # 执行中被 Agent 提交掉的条目（before 有 after 无）不算「工作区变更」。
+    changed.sort(key=lambda e: e["path"])
+    return changed
+
+
+def _handle_gitcommit(
+    ctx: TenantContext, message: str, context: dict, workdir: str = "",
+) -> tuple[str, dict]:
+    """gitcommit 意图：本地工作区普通 git 提交并推送（与 GitPanel 同一套 workspace_git）。
+
+    路由原则（用户明确要求）：「提交并推送代码」是普通 git 操作，
+    不自动关联需求走平台 devops 链路；只有显式点名需求（消息带标题
+    或上下文已选）才把本次提交挂到需求（commit message 前缀 + 记录
+    activity），并提示可继续走平台流程。
+
+    无变更 / 无远端 / 非 git 仓库等失败抛 ValueError，由 handle_chat
+    外层降级为文本回复。"""
+    import workspace_git
+
+    root = _proto_root(ctx, workdir)
+    req = _gitcommit_explicit_requirement(ctx, message, context)
+    subject = _gitcommit_message(message)
+    if req:
+        subject = f"「{req['title']}」{subject}"
+
+    status = workspace_git.git_status(root)
+    if status["branch"] is None:
+        raise ValueError("当前目录还不是 git 仓库，请先在右侧 Git 面板初始化")
+    if not status.get("entries"):
+        raise ValueError("工作区没有变更可提交")
+
+    workspace_git.stage(root, [])
+    summary = workspace_git.commit(root, subject)
+
+    pushed = ""
+    remote = workspace_git.remote_url(root)
+    if remote:
+        pushed = workspace_git.push(root)
+    # 无远端不算失败：本地提交已完成，提示配置 origin 即可推送。
+
+    log_activity(ctx, "workspace.git_committed", {
+        "subject": subject[:120], "summary": summary,
+        "pushed": bool(remote), "requirementId": str(req["id"]) if req else None,
+    })
+    reply = f"已提交：{summary}"
+    if remote:
+        reply += f"\n已推送到 origin（{remote}）。{pushed and chr(10) + pushed.splitlines()[0] or ''}"
+    else:
+        reply += "\n未配置 origin 远端，暂只在本地提交；在 Git 面板配置 remote 后可推送。"
+    if req:
+        reply += f"\n本次提交已关联需求「{req['title']}」。"
+    else:
+        reply += "\n（普通 git 提交，未关联需求；如需绑定需求请在消息里带上需求标题。）"
+    return reply, {
+        "kind": "gitcommit",
+        "summary": summary,
+        "subject": subject[:120],
+        "pushed": bool(remote),
+        "requirementId": str(req["id"]) if req else None,
     }
 
 
@@ -867,7 +1311,17 @@ def _handle_runserver(
         raise ValueError(
             f"dev server 启动失败（exit {result['returnCode']}）：\n{result.get('logTail') or '（无输出）'}"
         )
-    log_activity(ctx, "workspace.dev_started_by_chat", {"workdir": str(base), "port": result.get("port")})
+    log_activity(ctx, "workspace.dev_started_by_chat", {
+        "workdir": str(base), "port": result.get("port"),
+        "adopted": bool(result.get("adopted")),
+    })
+    if result.get("adopted"):
+        # 外部接管：检测到用户已在本目录跑着 dev server，直接复用。
+        return (
+            f"检测到该目录已有运行中的 dev server（http://127.0.0.1:{result['port']}），已直接接入预览，"
+            "未重复启动新进程。右侧「预览」页签正在渲染，说「停掉服务器」可随时停止（会终止该服务）。",
+            {"kind": "devserver", "status": "running", "port": result.get("port"), "adopted": True},
+        )
     if result["status"] == "running":
         reply = (
             f"dev server 已就绪（http://127.0.0.1:{result['port']}）——右侧「预览」页签正在渲染，"
@@ -932,6 +1386,38 @@ def _context_requirement(ctx: TenantContext, message: str, context: dict) -> dic
             return r
     # Only auto-select when there is exactly one candidate; otherwise ask.
     return rows[0] if len(rows) == 1 else None
+
+
+def _requirement_missing_reply(ctx: TenantContext, action: str, intent: str = "") -> dict:
+    """需求上下文缺失时的回复——区分「无需求」与「多条需求需选择」。
+
+    本地工作台聊天区没有「选择需求」的 UI 入口，只能靠消息里带完整标题
+    或唯一一条需求自动命中；多条需求时返回可选需求列表（前端渲染选择
+    卡片，点选即以该需求为上下文重发），同时保留文字引导作为兜底。
+
+    返回 {reply: str, result: dict}；result 带 kind="requirement_picker"
+    + requirements 列表 + pendingIntent，前端据此渲染选择器。"""
+    total = db.fetch_one(
+        "SELECT COUNT(*) AS c FROM requirements WHERE tenant_id=%s",
+        (ctx.tenant["id"],),
+    )
+    if not total or int(total["c"]) == 0:
+        reply = f"当前租户还没有需求，无法{action}。请先在「需求管理」新建一条需求，或在「会议纪要」提取需求。"
+        return {"reply": reply, "result": {"kind": "error", "error": reply}}
+    rows = db.fetch_all(
+        """SELECT id, title, status FROM requirements
+           WHERE tenant_id=%s ORDER BY created_at DESC LIMIT 20""",
+        (ctx.tenant["id"],),
+    )
+    reply = f"当前有多条需求，无法确定{action}的目标。请在下方选择一条需求，或在消息里带上完整需求标题（例如：为「{rows[0]['title']}」{action}）。"
+    return {
+        "reply": reply,
+        "result": {
+            "kind": "requirement_picker",
+            "pendingIntent": intent or None,
+            "requirements": [{"id": r["id"], "title": r["title"], "status": r["status"]} for r in rows],
+        },
+    }
 
 
 def _context_environment(ctx: TenantContext, message: str, context: dict) -> dict | None:
@@ -1128,6 +1614,13 @@ def handle_chat(
                 result = {"kind": "requirements", "items": created}
                 reply = f"已从会议「{meeting['title']}」提取并保存 {len(created)} 条需求，可在「需求管理」继续设计或全流程执行。"
 
+        elif intent == "delete":
+            reply, result = _handle_delete(ctx, message, str(context.get("workdir") or ""))
+
+        elif intent == "gitcommit":
+            # 普通 git 提交推送（非显式不关联需求，见 _handle_gitcommit）。
+            reply, result = _handle_gitcommit(ctx, message, context, str(context.get("workdir") or ""))
+
         elif intent == "writefile":
             reply, result = _handle_writefile(ctx, message, agent, str(context.get("workdir") or ""))
 
@@ -1153,7 +1646,9 @@ def handle_chat(
         elif intent == "design":
             req = _context_requirement(ctx, message, context)
             if not req:
-                reply = "当前租户还没有需求。请先在「会议纪要」提取需求，或在「需求管理」新建一条需求。"
+                pick = _requirement_missing_reply(ctx, "生成原型与架构", intent)
+                reply = pick["reply"]
+                result = pick["result"]
             else:
                 designed = design_requirement(ctx, req)
                 result = {"kind": "requirement", "item": designed}
@@ -1162,7 +1657,9 @@ def handle_chat(
         elif intent == "breakdown":
             req = _context_requirement(ctx, message, context)
             if not req:
-                reply = "请先选择一条需求，我再为它拆解研发任务。"
+                pick = _requirement_missing_reply(ctx, "拆解研发任务", intent)
+                reply = pick["reply"]
+                result = pick["result"]
             else:
                 tasks = breakdown_requirement(ctx, req)
                 result = {"kind": "tasks", "items": tasks}
@@ -1171,7 +1668,9 @@ def handle_chat(
         elif intent == "code":
             req = _context_requirement(ctx, message, context)
             if not req:
-                reply = "请先选择一条需求，我再开始编码。"
+                pick = _requirement_missing_reply(ctx, "生成代码", intent)
+                reply = pick["reply"]
+                result = pick["result"]
             else:
                 artifact = code_requirement(ctx, req)
                 result = {"kind": "artifact", "item": artifact}
@@ -1180,7 +1679,9 @@ def handle_chat(
         elif intent == "test":
             req = _context_requirement(ctx, message, context)
             if not req:
-                reply = "请先选择一条需求，我再生成并执行测试。"
+                pick = _requirement_missing_reply(ctx, "生成并执行测试", intent)
+                reply = pick["reply"]
+                result = pick["result"]
             else:
                 run = test_requirement(ctx, req)
                 result = {"kind": "testRun", "item": run}
@@ -1189,7 +1690,9 @@ def handle_chat(
         elif intent == "pipeline":
             req = _context_requirement(ctx, message, context)
             if not req:
-                reply = "请先选择一条需求，我再生成并执行 CI/CD 流水线。"
+                pick = _requirement_missing_reply(ctx, "生成并执行流水线", intent)
+                reply = pick["reply"]
+                result = pick["result"]
             else:
                 pipeline = ensure_pipeline(ctx, req, agent)
                 artifact = db.fetch_one(
@@ -1246,7 +1749,9 @@ def handle_chat(
         elif intent == "autopilot":
             req = _context_requirement(ctx, message, context)
             if not req:
-                reply = "请先选择一条需求，我再启动端到端自动化。"
+                pick = _requirement_missing_reply(ctx, "启动端到端自动化", intent)
+                reply = pick["reply"]
+                result = pick["result"]
             else:
                 env = _context_environment(ctx, message, context)
                 outcome = autopilot(ctx, req, env)
@@ -1262,9 +1767,20 @@ def handle_chat(
                 "SELECT role, content FROM messages WHERE conversation_id=%s ORDER BY created_at DESC LIMIT 8",
                 (conversation["id"],),
             )
+            # 对话前后 git 状态快照：chat 分支 Agent 可能真实改文件（如「改下
+            # 配色」）。对比快照把实际变更写进 action_result → 前端工作台
+            # 联动刷新；同时戳穿「声称改了但没落盘」的幻觉回复。
+            workdir = str(context.get("workdir") or "") or None
+            before = _chat_git_snapshot(ctx, workdir)
             with acp_agent.cancel_scope(f"chat:{conversation['id']}"):
-                reply = agents.chat_reply(message, agent, list(reversed(history)), cwd=str(context.get("workdir") or "") or None)
-            result = {"kind": "chat"}
+                reply = agents.chat_reply(message, agent, list(reversed(history)), cwd=workdir)
+            after = _chat_git_snapshot(ctx, workdir)
+            changed = _chat_git_diff_entries(before, after)
+            result = {"kind": "chat", "changedFiles": changed}
+            if changed:
+                log_activity(ctx, "workspace.chat_mutated", {
+                    "workdir": workdir, "files": changed[:20],
+                })
     except HTTPException:
         raise
     except acp_agent.AgentCancelled:

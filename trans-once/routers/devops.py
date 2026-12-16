@@ -331,16 +331,48 @@ def create_pipeline(tenant_id: str, body: dict = Body(...), user: dict = Depends
         "SELECT id FROM projects WHERE id=%s AND tenant_id=%s", (project_id, tenant_id)
     ):
         raise HTTPException(400, "项目不存在或不属于当前租户")
+    jenkins_connection_id = body.get("jenkinsConnectionId") or None
+    jenkins_job = (body.get("jenkinsJob") or "").strip() or None
+    if jenkins_job and not jenkins_connection_id:
+        raise HTTPException(400, "绑定 Jenkins 任务需要先选择连接")
+    if jenkins_connection_id:
+        if not db.fetch_one(
+            "SELECT id FROM jenkins_connections WHERE id=%s AND tenant_id=%s",
+            (jenkins_connection_id, tenant_id),
+        ):
+            raise HTTPException(400, "Jenkins 连接不存在或不属于当前租户")
     row = db.execute_returning(
-        """INSERT INTO pipelines (tenant_id, project_id, name, description, stages, trigger, created_by)
-           VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+        """INSERT INTO pipelines
+           (tenant_id, project_id, name, description, stages, trigger,
+            jenkins_connection_id, jenkins_job, created_by)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
         (
             tenant_id, body.get("projectId"), name, body.get("description"),
-            Json(body.get("stages") or []), body.get("trigger") or "manual", user["id"],
+            Json(body.get("stages") or []), body.get("trigger") or "manual",
+            jenkins_connection_id if jenkins_job else None, jenkins_job, user["id"],
         ),
     )
-    log_activity(ctx, "pipeline.created", {"name": name})
+    log_activity(ctx, "pipeline.created", {"name": name, "jenkinsJob": jenkins_job})
     return serializers.pipeline(row)
+
+
+@router.post("/pipelines/{pipeline_id}/run-sync")
+def run_pipeline_sync(
+    tenant_id: str, pipeline_id: str, user: dict = Depends(get_current_user)
+):
+    """同步 running 状态的 Jenkins run 到当前真实状态。"""
+    ctx = load_tenant_context(user, tenant_id, "pipelines")
+    pipeline = db.fetch_one("SELECT * FROM pipelines WHERE id=%s AND tenant_id=%s", (pipeline_id, tenant_id))
+    if not pipeline:
+        raise HTTPException(404, "流水线不存在")
+    run = db.fetch_one(
+        """SELECT * FROM pipeline_runs WHERE pipeline_id=%s AND tenant_id=%s
+           AND status='running' ORDER BY started_at DESC LIMIT 1""",
+        (pipeline_id, tenant_id),
+    )
+    if not run:
+        raise HTTPException(400, "没有待同步的运行记录")
+    return orchestration.sync_pipeline_run(ctx, run)
 
 
 @router.delete("/pipelines/{pipeline_id}")

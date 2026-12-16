@@ -5,6 +5,7 @@ import type {
   TenantSummary, TestRun, AgentRun, ActivityEvent, GitlabConnection, GitRepo,
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
   WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus,
+  JenkinsConnection, JenkinsJob, IntegrationsSummary, StorageEndpointView,
 } from "../types";
 
 const BASE = "/api";
@@ -322,6 +323,8 @@ export const api = {
       get<{ files: { status: string; path: string; oldPath?: string }[] }>(`${T(tid)}/workspace/git-commit?sha=${encodeURIComponent(sha)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
     gitDiff: (tid: string, sha: string, path: string, root?: string) =>
       get<{ diff: string }>(`${T(tid)}/workspace/git-diff?sha=${encodeURIComponent(sha)}&path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    gitWorktreeDiff: (tid: string, path: string, staged: boolean, root?: string) =>
+      get<{ diff: string }>(`${T(tid)}/workspace/git-worktree-diff?path=${encodeURIComponent(path)}&staged=${staged}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
     gitRangeDiff: (tid: string, shaA: string, shaB: string, root?: string, path?: string) =>
       get<{ diff: string; a: string; b: string }>(`${T(tid)}/workspace/git-range-diff?shaA=${encodeURIComponent(shaA)}&shaB=${encodeURIComponent(shaB)}${path ? `&path=${encodeURIComponent(path)}` : ""}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
     gitFileLog: (tid: string, path: string, root?: string, limit = 50) =>
@@ -331,7 +334,7 @@ export const api = {
     gitBranchCreate: (tid: string, name: string, root?: string, fromRef?: string) =>
       post<{ ok: true; current: string | null; branches: string[] }>(`${T(tid)}/workspace/git-branch-create`, { name, root, fromRef }),
     gitBranchCheckout: (tid: string, name: string, root?: string) =>
-      post<{ ok: true; current: string | null; branches: string[]; entries: WorkbenchGitStatus["entries"] }>(`${T(tid)}/workspace/git-branch-checkout`, { name, root }),
+      post<WorkbenchGitStatus & { ok: true; current: string | null; branches: string[] }>(`${T(tid)}/workspace/git-branch-checkout`, { name, root }),
     gitBranchDelete: (tid: string, name: string, root?: string, force = false) =>
       post<{ ok: true; current: string | null; branches: string[] }>(`${T(tid)}/workspace/git-branch-delete`, { name, root, force }),
     gitReset: (tid: string, sha: string, mode: "soft" | "mixed" | "hard", root?: string) =>
@@ -380,6 +383,7 @@ export const api = {
     remove: (tid: string, pid: string) => del<{ ok: true }>(`${T(tid)}/pipelines/${pid}`),
     run: (tid: string, pid: string, artifactId?: string) =>
       post<PipelineRun>(`${T(tid)}/pipelines/${pid}/run`, { artifactId }),
+    runSync: (tid: string, pid: string) => post<PipelineRun>(`${T(tid)}/pipelines/${pid}/run-sync`, {}),
     runs: (tid: string) => get<PipelineRun[]>(`${T(tid)}/pipeline-runs`),
   },
 
@@ -462,6 +466,52 @@ export const api = {
       post<RepoAccessRequest>(`${T(tid)}/repo-access-requests/${requestId}/reject`, { note }),
     revoke: (tid: string, rid: string, userId: string) =>
       del<{ ok: true }>(`${T(tid)}/repos/${rid}/access/${userId}`),
+  },
+
+  jenkins: {
+    connections: (tid: string) => get<JenkinsConnection[]>(`${T(tid)}/jenkins/connections`),
+    createConnection: (tid: string, body: { name: string; baseUrl: string; username: string; token: string; insecureTls?: boolean }) =>
+      post<JenkinsConnection>(`${T(tid)}/jenkins/connections`, body),
+    updateConnection: (tid: string, cid: string, body: Partial<{ name: string; baseUrl: string; username: string; token: string; insecureTls: boolean }>) =>
+      patch<JenkinsConnection>(`${T(tid)}/jenkins/connections/${cid}`, body),
+    removeConnection: (tid: string, cid: string) => del<{ ok: true }>(`${T(tid)}/jenkins/connections/${cid}`),
+    testConnection: (tid: string, cid: string) =>
+      post<{ ok: boolean; account?: string; connection: JenkinsConnection }>(`${T(tid)}/jenkins/connections/${cid}/test`),
+    jobs: (tid: string, cid: string, q?: string) =>
+      get<{ jobs: JenkinsJob[] }>(`${T(tid)}/jenkins/connections/${cid}/jobs${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+
+    bindPipeline: (tid: string, pid: string, body: { connectionId: string | null; job: string | null }) =>
+      put<Pipeline>(`${T(tid)}/pipelines/${pid}/jenkins`, body),
+    lastBuild: (tid: string, pid: string) =>
+      get<{ job: string | null; lastBuild?: { number: number; building: boolean; result: string | null; url?: string | null; duration?: number } | null; error?: string }>(`${T(tid)}/pipelines/${pid}/jenkins/last-build`),
+  },
+
+  integrations: {
+    summary: (tid: string) => get<IntegrationsSummary>(`${T(tid)}/integrations`),
+    activate: (tid: string, kind: "gitlab" | "jenkins", cid: string) =>
+      post<GitlabConnection | JenkinsConnection>(`${T(tid)}/integrations/${kind}/connections/${cid}/activate`, {}),
+
+    createGitlab: (tid: string, body: { name: string; baseUrl: string; token: string; insecureTls?: boolean; isActive?: boolean }) =>
+      post<GitlabConnection>(`${T(tid)}/integrations/gitlab/connections`, body),
+    updateGitlab: (tid: string, cid: string, body: Partial<{ name: string; baseUrl: string; token: string; insecureTls: boolean }>) =>
+      patch<GitlabConnection>(`${T(tid)}/integrations/gitlab/connections/${cid}`, body),
+    removeGitlab: (tid: string, cid: string) => del<{ ok: true }>(`${T(tid)}/integrations/gitlab/connections/${cid}`),
+
+    createJenkins: (tid: string, body: { name: string; baseUrl: string; username: string; token: string; insecureTls?: boolean; isActive?: boolean }) =>
+      post<JenkinsConnection>(`${T(tid)}/integrations/jenkins/connections`, body),
+    updateJenkins: (tid: string, cid: string, body: Partial<{ name: string; baseUrl: string; username: string; token: string; insecureTls: boolean }>) =>
+      patch<JenkinsConnection>(`${T(tid)}/integrations/jenkins/connections/${cid}`, body),
+    removeJenkins: (tid: string, cid: string) => del<{ ok: true }>(`${T(tid)}/integrations/jenkins/connections/${cid}`),
+
+    createStorage: (tid: string, body: { name: string; endpoint: string; accessKey: string; secretKey: string; bucket: string; useTls?: boolean }) =>
+      post<StorageEndpointView>(`${T(tid)}/integrations/storage/endpoints`, body),
+    updateStorage: (tid: string, eid: string, body: Partial<{ name: string; endpoint: string; accessKey: string; secretKey: string; bucket: string; useTls: boolean }>) =>
+      put<StorageEndpointView>(`${T(tid)}/integrations/storage/endpoints/${eid}`, body),
+    removeStorage: (tid: string, eid: string) => del<{ ok: true }>(`${T(tid)}/integrations/storage/endpoints/${eid}`),
+    activateStorage: (tid: string, eid: string) =>
+      post<StorageEndpointView & { reachable: boolean }>(`${T(tid)}/integrations/storage/endpoints/${eid}/activate`, {}),
+    testStorage: (tid: string, body: { endpoint: string; accessKey: string; secretKey: string; bucket: string; useTls?: boolean }) =>
+      post<{ ok: boolean; bucketExists: boolean; bucket: string }>(`${T(tid)}/integrations/storage/test`, body),
   },
 
   chat: {
