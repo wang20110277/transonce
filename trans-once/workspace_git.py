@@ -26,13 +26,20 @@ def _run(root: Path, args: list[str], timeout: int = GIT_TIMEOUT_SECONDS) -> sub
 
 
 def git_status(root: Path) -> dict:
-    """返回 {branch: str|None, entries: {相对路径: "staged"|"modified"|"untracked"}}。"""
+    """返回 {branch, entries: {路径: 状态}, letters: {路径: 字母码}}。
+
+    entries 三分类不变（staged/modified/untracked）；letters 额外保留
+    porcelain 的字母状态码（A=新增 M=修改 D=删除 R=改名 U=未跟踪），
+    供前端渲染 VSCode 风格的彩色徽标。
+
+    --untracked-files=all：未跟踪目录不折叠成一条 dir/ 记录，里面的文件
+    逐个列出（VSCode 源代码管理面板同款行为）——否则目录里有文件也看不到。"""
     try:
-        proc = _run(root, ["status", "--porcelain=v2", "-z", "--branch"])
+        proc = _run(root, ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"])
     except Exception:  # noqa: BLE001 — 无 git / 超时：降级为空状态
-        return {"branch": None, "entries": {}}
+        return {"branch": None, "entries": {}, "letters": {}}
     if proc.returncode != 0:
-        return {"branch": None, "entries": {}}
+        return {"branch": None, "entries": {}, "letters": {}}
     return parse_porcelain_z(proc.stdout)
 
 
@@ -41,8 +48,12 @@ def parse_porcelain_z(payload: bytes) -> dict:
 
     -z 模式下每条记录以 NUL 结尾；改名记录（"2 "）额外跟一段 NUL 结尾
     的原路径，必须吞掉否则后续记录错位。
+
+    letters 字段：X（暂存侧）/Y（工作区侧）字母取「更显著」的一个——
+    staged 侧非 "." 优先（用户刚暂存的动作最重要），否则取工作区侧；
+    双方均为 M 时显示 M。例：A=新增、M=修改、D=删除、R=改名、U=未跟踪。
     """
-    result: dict = {"branch": None, "entries": {}}
+    result: dict = {"branch": None, "entries": {}, "letters": {}}
     tokens = payload.split(b"\x00")
     i = 0
     while i < len(tokens):
@@ -56,6 +67,7 @@ def parse_porcelain_z(payload: bytes) -> dict:
         elif token.startswith(b"? "):
             path = token[2:].decode("utf-8", errors="replace")
             result["entries"][path] = "untracked"
+            result["letters"][path] = "U"
         elif token.startswith(b"1 "):
             # 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path> —— 9 字段，空格分隔，
             # 路径可能含空格，maxsplit 保余量。
@@ -76,9 +88,13 @@ def parse_porcelain_z(payload: bytes) -> dict:
 
 def _classify(result: dict, xy: bytes, raw_path: bytes) -> None:
     path = raw_path.decode("utf-8", errors="replace")
-    if xy[:1] != b".":
+    x, y = xy[:1].decode("utf-8", errors="replace"), xy[1:2].decode("utf-8", errors="replace")
+    # 字母码：staged 侧优先（暂存动作最显著），否则工作区侧；'?'→'U'。
+    letter = "U" if x == "?" else (x if x != "." else (y if y != "." else "M"))
+    result["letters"][path] = letter
+    if x != ".":
         result["entries"][path] = "staged"
-    elif xy[1:2] != b".":
+    elif y != ".":
         result["entries"][path] = "modified"
 
 
@@ -277,6 +293,47 @@ def commit_diff(root: Path, sha: str, path: str) -> dict:
         raise ValueError(_stderr_hint(proc))
     out = proc.stdout.decode("utf-8", errors="replace")
     # diff-tree 首行是提交 sha（噪声）——从 diff --git 起保留。
+    lines = out.splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith("diff --git")), 0)
+    return {"diff": "\n".join(lines[start:]).strip()}
+
+
+def worktree_diff(root: Path, path: str, staged: bool = False) -> dict:
+    """工作区未提交改动的 unified diff（GitPanel 变更列表点击文件）。
+
+    staged=True → 暂存区 vs HEAD（`git diff --cached`，含暂存的新增/删除）；
+    staged=False → 工作区 vs 暂存区（`git diff`）；未跟踪文件 git diff 无输出，
+    退化为 `git diff --no-index /dev/null <file>` 生成整文件新增 diff。
+
+    `git diff` 有差异时 returncode==1 属正常，与 no-index 同，仅 returncode
+    >1（真错误）转 ValueError。返回 {diff: str}；无差异返回空串。"""
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库")
+    rel = (path or "").strip()
+    if not rel or "\\" in rel or rel.startswith("/"):
+        raise ValueError("非法的文件路径")
+    for seg in rel.split("/"):
+        if seg in ("", ".", ".."):
+            raise ValueError("非法的文件路径")
+    try:
+        if staged:
+            proc = _run(root, ["diff", "--cached", "--no-color", "--", rel], timeout=10)
+        else:
+            tracked = _run(root, ["ls-files", "--error-unmatch", "--", rel], timeout=10)
+            if tracked.returncode == 0:
+                proc = _run(root, ["diff", "--no-color", "--", rel], timeout=10)
+            else:
+                # 未跟踪：与空文件比较，生成整文件新增 diff（no-index 有差异 exit 1）。
+                proc = _run(
+                    root,
+                    ["diff", "--no-index", "--no-color", "--", "/dev/null", str(root / rel)],
+                    timeout=10,
+                )
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git diff 失败：{exc}") from exc
+    if proc.returncode not in (0, 1):
+        raise ValueError(_stderr_hint(proc))
+    out = proc.stdout.decode("utf-8", errors="replace")
     lines = out.splitlines()
     start = next((i for i, l in enumerate(lines) if l.startswith("diff --git")), 0)
     return {"diff": "\n".join(lines[start:]).strip()}

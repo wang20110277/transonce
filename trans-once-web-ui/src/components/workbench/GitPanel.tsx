@@ -5,11 +5,12 @@
 //   非 git 仓库时引导一键初始化；操作输出与错误就地展示。
 import { useCallback, useEffect, useState } from "react";
 import {
-  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon, Trash2, Undo2, FolderOpen,
+  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon, FileCode2, Trash2, Undo2, FolderOpen,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
 import type { GitCommit, WorkbenchGitStatus } from "../../types";
+import type { DiffTarget } from "./DiffView";
 
 const STAGE_DOT: Record<string, string> = {
   staged: "bg-emerald-500",
@@ -45,8 +46,9 @@ export function GitPanel({
   root?: string;
   refreshKey: number;
   onOpenFile?: (path: string) => void;
-  /** 点击变更文件/比较提交 → 编辑区只读 diff 视图（由 LocalWorkbench 切页签）。 */
-  onShowDiff?: (target: { kind: "commit"; sha: string; path: string } | { kind: "range"; shaA: string; shaB: string; path?: string }) => void;
+  /** 点击变更文件/比较提交 → 编辑区只读 diff 视图（由 LocalWorkbench 切页签）。
+      变更列表点文件 = 未提交改动 diff（worktree）；历史点文件 = 提交 diff。 */
+  onShowDiff?: (target: DiffTarget) => void;
   /** 外部请求打开某文件的提交历史（文件树「历史」按钮）；消费后回调清空。 */
   fileHistoryRequest?: string | null;
   onFileHistoryConsumed?: () => void;
@@ -90,7 +92,7 @@ export function GitPanel({
     if (name === git.branch) { setBranchMenu(false); return; }
     void guard("checkout", async () => {
       const r = await api.workspace.gitBranchCheckout(tid, name, root || undefined);
-      setGit({ branch: r.current, entries: r.entries || {} });
+      setGit({ branch: r.current, entries: r.entries || {}, letters: r.letters });
       setOutput(`已切换到分支 ${name}`);
       setBranchMenu(false);
       onMutated?.();
@@ -133,7 +135,7 @@ export function GitPanel({
     void guard("discard", async () => {
       // 后端返回最新 git 状态——写回让变更列表即时清掉已丢弃项。
       const r = await api.workspace.gitDiscard(tid, paths, root || undefined);
-      setGit({ branch: r.branch, entries: r.entries });
+      setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
       setOutput(`已丢弃 ${label}`);
       onMutated?.();
     });
@@ -248,21 +250,21 @@ export function GitPanel({
   const stagePaths = (paths: string[]) =>
     guard("stage", async () => {
       const r = await api.workspace.gitStage(tid, paths, root || undefined);
-      setGit({ branch: r.branch, entries: r.entries });
+      setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
       setOutput(`已暂存 ${paths.length || "全部"} 个变更`);
     });
 
   const unstagePaths = (paths: string[]) =>
     guard("unstage", async () => {
       const r = await api.workspace.gitUnstage(tid, paths, root || undefined);
-      setGit({ branch: r.branch, entries: r.entries });
+      setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
       setOutput("已取消暂存");
     });
 
   const doCommit = () =>
     guard("commit", async () => {
       const r = await api.workspace.gitCommit(tid, message, root || undefined);
-      setGit({ branch: r.branch, entries: r.entries });
+      setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
       setMessage("");
       setOutput(`提交完成：${r.summary}`);
       onMutated?.();
@@ -271,7 +273,7 @@ export function GitPanel({
   const doPush = () =>
     guard("push", async () => {
       const r = await api.workspace.gitPush(tid, root || undefined);
-      setGit({ branch: r.branch, entries: r.entries });
+      setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
       setOutput(r.output || "已推送");
     });
 
@@ -287,25 +289,63 @@ export function GitPanel({
   const staged = entries.filter(([, s]) => s === "staged");
   const changes = entries.filter(([, s]) => s !== "staged");
   const isRepo = git.branch != null;
+  // VSCode 源代码管理风格：文件名为主体，所在目录以淡色尾随显示。
+  const fileName = (path: string) => path.split("/").pop() || path;
+  const fileDir = (path: string) => {
+    const idx = path.lastIndexOf("/");
+    return idx < 0 ? "" : path.slice(0, idx + 1);
+  };
+  // 字母徽标配色（A=新增绿 M=修改黄 D=删除红 R=改名蓝 U=未跟踪天蓝），
+  // 与历史区 FILE_STATUS_STYLE 同一视觉体系。
+  const LETTER_STYLE: Record<string, string> = {
+    A: "text-emerald-600 dark:text-emerald-400",
+    M: "text-amber-600 dark:text-amber-400",
+    D: "text-rose-600 dark:text-rose-400",
+    R: "text-sky-600 dark:text-sky-400",
+    U: "text-sky-500 dark:text-sky-400",
+  };
 
-  const renderFile = (path: string, status: string, stagedGroup: boolean) => (
+  const renderFile = (path: string, status: string, stagedGroup: boolean) => {
+    const letter = git.letters?.[path] ?? (status === "untracked" ? "U" : status === "staged" ? "A" : "M");
+    return (
     <div
       key={`${stagedGroup}-${path}`}
       className="group flex items-center gap-1.5 px-2 py-1 text-xs hover:bg-muted transition-colors cursor-pointer"
-      onClick={() => onOpenFile?.(path)}
-      title={path}
+      onClick={() => {
+        // 点击变更文件 = 查看未提交改动 diff（工作区 vs 暂存区 / 暂存区 vs HEAD）。
+        if (onShowDiff) onShowDiff({ kind: "worktree", path, staged: status === "staged" });
+        else onOpenFile?.(path);
+      }}
+      title={`${path}\n${letter}（${STAGE_LABEL[status]}）\n点击查看改动（未提交 diff）`}
     >
       {stagedGroup ? (
         <Minus className="w-3 h-3 text-muted-foreground shrink-0" />
       ) : (
         <Plus className="w-3 h-3 text-muted-foreground shrink-0" />
       )}
-      <FileIcon className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
-      <span className="flex-1 truncate">{path.split("/").pop()}</span>
+      <span
+        className={`w-3.5 shrink-0 text-center font-bold text-[10px] font-mono select-none ${LETTER_STYLE[letter] ?? "text-muted-foreground"}`}
+        title={`${letter} = ${letter === "U" ? "未跟踪" : letter === "A" ? "新增" : letter === "M" ? "修改" : letter === "D" ? "删除" : letter === "R" ? "改名" : letter}`}
+      >
+        {letter}
+      </span>
+      {/* 删除态：文件名加删除线（VSCode 风格），颜色随之减淡。 */}
+      <span className={`truncate font-medium ${letter === "D" ? "line-through text-muted-foreground/70" : ""}`}>{fileName(path)}</span>
+      {fileDir(path) && (
+        <span className="text-[10px] text-muted-foreground/70 truncate shrink-0">{fileDir(path)}</span>
+      )}
       <span className="text-[10px] text-muted-foreground/70 shrink-0 hidden group-hover:inline">
         {STAGE_LABEL[status]}
       </span>
       <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${STAGE_DOT[status]}`} />
+      <Button
+        variant="ghost" size="icon" className="h-5 w-5 shrink-0 text-muted-foreground/60 hover:text-foreground"
+        title="在编辑器中打开当前内容"
+        disabled={!!busy}
+        onClick={(ev) => { ev.stopPropagation(); onOpenFile?.(path); }}
+      >
+        <FileCode2 className="w-3 h-3" />
+      </Button>
       {!stagedGroup && (
         <Button
           variant="ghost" size="icon" className="h-5 w-5 shrink-0 text-muted-foreground/60 hover:text-rose-500"
@@ -333,7 +373,8 @@ export function GitPanel({
         {stagedGroup ? <Minus className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
       </Button>
     </div>
-  );
+    );
+  };
 
   return (
     <div className="h-full flex flex-col bg-card">

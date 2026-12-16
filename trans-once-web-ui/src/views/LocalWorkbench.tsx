@@ -43,6 +43,8 @@ export function LocalWorkbench({
   // 聊天「启动并预览」激活运行模式的信号量（每次 +1 触发 Preview 拉取状态）。
   const [devActivateKey, setDevActivateKey] = useState(0);
   const [refreshKey, setRefreshKey] = useState(0);
+  // 编辑器强制重载信号：Agent 覆盖写入了「当前已打开的文件」时 +1，让 Editor 重拉磁盘内容。
+  const [editorReloadKey, setEditorReloadKey] = useState(0);
   const [publish, setPublish] = useState<{ path: string; isDir: boolean; name: string } | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
@@ -67,6 +69,26 @@ export function LocalWorkbench({
   const expandStudio = () => {
     setStudioCollapsed(false);
     localStorage.setItem("transonce.localworkbench.studio", "expanded");
+  };
+  // 中栏折叠：收起 Agent 对话区为窄图标条，宽度让给右侧 Studio 工作台。
+  const [chatCollapsed, setChatCollapsed] = useState(() => localStorage.getItem("transonce.localworkbench.chat") === "collapsed");
+  const collapseChat = () => {
+    setChatCollapsed(true);
+    localStorage.setItem("transonce.localworkbench.chat", "collapsed");
+  };
+  const expandChat = () => {
+    setChatCollapsed(false);
+    localStorage.setItem("transonce.localworkbench.chat", "expanded");
+  };
+  // 文件/Git 面板折叠：收起 Studio 内的 260px 侧栏为窄图标条，宽度让给编辑/预览区。
+  const [filesPanelCollapsed, setFilesPanelCollapsed] = useState(() => localStorage.getItem("transonce.localworkbench.filesPanel") === "collapsed");
+  const collapseFilesPanel = () => {
+    setFilesPanelCollapsed(true);
+    localStorage.setItem("transonce.localworkbench.filesPanel", "collapsed");
+  };
+  const expandFilesPanel = () => {
+    setFilesPanelCollapsed(false);
+    localStorage.setItem("transonce.localworkbench.filesPanel", "expanded");
   };
   // 工作目录选择器：current 为正在浏览/选定的目录（相对工作区根）。
   const [dirPicker, setDirPicker] = useState<{ open: boolean; current: string }>({ open: false, current: "" });
@@ -316,7 +338,18 @@ export function LocalWorkbench({
         </div>
       )}
 
-      {/* 中栏：Agent 对话框（右栏工作台折叠时 flex-1 占满窗口；否则固定 420px） */}
+      {/* 中栏：Agent 对话框（可向左折叠：折叠时收成窄图标条，宽度让给右侧 Studio 工作台；
+          右栏工作台折叠时 flex-1 占满窗口；否则固定 420px） */}
+      {chatCollapsed ? (
+        <div className="w-12 bg-card border-r flex flex-col items-center py-3 gap-2 shrink-0">
+          <Button variant="ghost" size="icon" className="h-8 w-8" title="展开对话区" onClick={expandChat}>
+            <PanelLeftOpen className="w-4 h-4" />
+          </Button>
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 text-muted-foreground">
+            <MessageSquare className="w-4 h-4" title="Agent 对话（已折叠）" />
+          </div>
+        </div>
+      ) : (
       <section className={`${studioCollapsed ? "flex-1 min-w-[480px]" : "w-[420px] shrink-0"} border-r bg-card flex flex-col`}>
         <div className="h-16 px-4 flex items-center gap-2 border-b shrink-0">
           <div className="w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center shrink-0">
@@ -340,6 +373,9 @@ export function LocalWorkbench({
           >
             <FolderOpen className="w-3.5 h-3.5" />
             <span className="max-w-[110px] truncate">{workdir ? workdir : "选目录"}</span>
+          </Button>
+          <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠对话区（工作台占满窗口）" onClick={collapseChat}>
+            <PanelLeftClose className="w-4 h-4" />
           </Button>
         </div>
         {workdir && (
@@ -382,13 +418,31 @@ export function LocalWorkbench({
                 setPreviewPath(result.previewPath);
                 setTab("preview");
               } else {
+                // 覆盖写入了当前正打开的文件：path 不变，需强制 Editor 重载磁盘内容。
+                if (result.path === activePath) setEditorReloadKey((k) => k + 1);
                 setActivePath(result.path);
                 setTab("editor");
               }
             }
+            // delete 动作：聊天区删除文件/目录真实落盘 → 刷新文件树；
+            // 若删的正是当前打开/预览的文件，关闭编辑与预览。
+            if (result.kind === "delete" && typeof result.path === "string") {
+              setRefreshKey((k) => k + 1);
+              if (result.path === activePath) setActivePath(null);
+              if (result.path === previewPath) setPreviewPath(null);
+            }
+            // chat 动作带 changedFiles：Agent 在对话中真实改了工作区文件
+            // （前后 git 快照对比）→ 刷新文件树 + Git 面板；若改的正是当前
+            // 打开的文件，强制 Editor 重载磁盘内容。
+            if (result.kind === "chat" && Array.isArray(result.changedFiles) && result.changedFiles.length > 0) {
+              setRefreshKey((k) => k + 1);
+              const touched = (result.changedFiles as { path: string }[]).map((f) => f.path);
+              if (activePath && touched.includes(activePath)) setEditorReloadKey((k) => k + 1);
+            }
           }}
         />
       </section>
+      )}
 
       {/* 右栏：Studio 工作台（可向右折叠：折叠时整栏收成窄图标条，宽度让给中栏） */}
       {studioCollapsed ? (
@@ -416,7 +470,7 @@ export function LocalWorkbench({
             {diffTarget && (
               <button
                 onClick={() => setTab("diff")}
-                title={diffTarget.kind === "commit" ? `差异：${diffTarget.path}` : `比较：${diffTarget.shaA.slice(0, 8)} ↔ ${diffTarget.shaB.slice(0, 8)}`}
+                title={diffTarget.kind === "commit" ? `差异：${diffTarget.path}` : diffTarget.kind === "worktree" ? `未提交改动：${diffTarget.path}` : `比较：${diffTarget.shaA.slice(0, 8)} ↔ ${diffTarget.shaB.slice(0, 8)}`}
                 className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "diff" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
               >
                 <GitBranch className="w-3.5 h-3.5" /> 差异
@@ -434,7 +488,33 @@ export function LocalWorkbench({
           </Button>
         </div>
         <div className="flex-1 min-h-0 flex">
-          {/* 侧边栏（仿 VSCode）：窄活动条切换 文件 / Git 两个面板 */}
+          {/* 侧边栏（仿 VSCode）：窄活动条切换 文件 / Git 两个面板（可向左折叠） */}
+          {filesPanelCollapsed ? (
+            <div className="w-12 shrink-0 border-r flex flex-col items-center py-2 gap-2">
+              <Button variant="ghost" size="icon" className="h-8 w-8" title="展开文件面板" onClick={expandFilesPanel}>
+                <PanelLeftOpen className="w-4 h-4" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className={`h-8 w-8 ${sidePanel === "files" ? "text-foreground" : "text-muted-foreground"}`}
+                title="文件管理器"
+                onClick={() => { setSidePanel("files"); expandFilesPanel(); }}
+              >
+                <Files className="w-4 h-4" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className={`h-8 w-8 ${sidePanel === "git" ? "text-foreground" : "text-muted-foreground"}`}
+                title="源代码管理（暂存 / 提交 / 推送）"
+                onClick={() => { setSidePanel("git"); expandFilesPanel(); }}
+              >
+                <GitBranch className="w-4 h-4" />
+              </Button>
+              <div className="flex-1" />
+            </div>
+          ) : (
           <div className="w-[260px] shrink-0 border-r flex flex-col">
             <div className="flex border-b shrink-0">
               <button
@@ -450,6 +530,13 @@ export function LocalWorkbench({
                 className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-[11px] transition-colors ${sidePanel === "git" ? "text-foreground border-b-2 border-primary font-medium" : "text-muted-foreground hover:text-foreground"}`}
               >
                 <GitBranch className="w-3.5 h-3.5" /> Git
+              </button>
+              <button
+                onClick={collapseFilesPanel}
+                title="折叠文件面板（编辑区占满工作台）"
+                className="px-2 text-muted-foreground hover:text-foreground flex items-center shrink-0"
+              >
+                <PanelLeftClose className="w-3.5 h-3.5" />
               </button>
             </div>
             <div className="flex-1 min-h-0">
@@ -495,8 +582,9 @@ export function LocalWorkbench({
               )}
             </div>
           </div>
+          )}
           {tab === "editor" ? (
-            <Editor tid={tid ?? ""} path={activePath} onClose={() => setActivePath(null)} root={workdir || undefined} />
+            <Editor tid={tid ?? ""} path={activePath} onClose={() => setActivePath(null)} root={workdir || undefined} reloadKey={editorReloadKey} />
           ) : tab === "diff" ? (
             <DiffView
               tid={tid ?? ""}

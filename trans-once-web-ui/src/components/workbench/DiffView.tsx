@@ -1,9 +1,10 @@
 // 工作台差异视图——在编辑区以只读模式渲染 unified diff（GitHub 式着色）：
 //   + 行绿底 / − 行红底 / @@ hunk 头灰底 / 元信息行弱化。
-// 两种目标形态：
+// 三种目标形态：
 //   {sha, path}：单个提交中某文件的变更（历史 → 文件点击）；
-//   {shaA, shaB}：任意两个提交之间的全部差异（历史勾选 A/B 比较）。
-// 来源：Git 面板历史；ESC 或按钮返回编辑。
+//   {shaA, shaB}：任意两个提交之间的全部差异（历史勾选 A/B 比较）；
+//   {path, staged}：工作区未提交改动（Git 面板变更列表点击文件）。
+// 来源：Git 面板历史 / 变更列表；ESC 或按钮返回编辑。
 import { useEffect, useState } from "react";
 import { FileCode2, X, Loader2, ArrowLeft, GitCompareArrows } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,7 +12,8 @@ import { api } from "../../services/api";
 
 export type DiffTarget =
   | { kind: "commit"; sha: string; path: string }
-  | { kind: "range"; shaA: string; shaB: string; path?: string };
+  | { kind: "range"; shaA: string; shaB: string; path?: string }
+  | { kind: "worktree"; path: string; staged: boolean };
 
 export function DiffView({
   tid,
@@ -36,7 +38,9 @@ export function DiffView({
     setDiff("");
     const req = target.kind === "commit"
       ? api.workspace.gitDiff(tid, target.sha, target.path, root)
-      : api.workspace.gitRangeDiff(tid, target.shaA, target.shaB, root, target.path);
+      : target.kind === "worktree"
+        ? api.workspace.gitWorktreeDiff(tid, target.path, target.staged, root)
+        : api.workspace.gitRangeDiff(tid, target.shaA, target.shaB, root, target.path);
     req.then((r) => setDiff(r.diff))
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
@@ -54,8 +58,12 @@ export function DiffView({
 
   const plus = diff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).length;
   const minus = diff.split("\n").filter((l) => l.startsWith("-") && !l.startsWith("---")).length;
-  const title = target.kind === "commit" || target.path ? (target.path ?? "").split("/").pop() || "差异" : "两个提交比较";
-  const subtitle = target.kind === "commit" ? target.path : `${target.shaA.slice(0, 8)} ↔ ${target.shaB.slice(0, 8)}`;
+  const title = target.kind === "range" && !target.path ? "两个提交比较" : (target.path ?? "").split("/").pop() || "差异";
+  const subtitle = target.kind === "commit"
+    ? target.path
+    : target.kind === "worktree"
+      ? `${target.staged ? "暂存区 vs HEAD" : "工作区 vs 暂存区"}`
+      : `${target.shaA.slice(0, 8)} ↔ ${target.shaB.slice(0, 8)}`;
 
   return (
     <div className="flex-1 min-w-0 flex flex-col bg-card">

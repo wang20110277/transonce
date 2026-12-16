@@ -1,9 +1,10 @@
 // 对话面板——消息流 + 输入区（自 GlobalAIChat 抽取）。
 // 浮动对话与本地工作台中栏共用；状态全部来自 useChatSession 实例（session prop）。
-import { useEffect, useRef } from "react";
-import { Bot, Send, Sparkles, Loader2, Paperclip, CheckCircle2, Square } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Bot, Send, Sparkles, Loader2, Paperclip, CheckCircle2, Square, ClipboardList, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import type { ChatMessage } from "../../types";
 import type { ChatSession } from "../../lib/useChatSession";
 
 const SUGGESTIONS = [
@@ -29,6 +30,19 @@ export function ChatPanel({
     activeId, send, cancel,
   } = session;
   const endRef = useRef<HTMLDivElement>(null);
+  // 需求选择卡片：只对最后一条 picker 消息生效（历史消息的选择器已消费）。
+  const [pickedRequirement, setPickedRequirement] = useState<string | null>(null);
+
+  // 点选需求：合成「为「标题」原消息」重发，并带 requirementId 上下文——
+  // 意图分类与需求定位（_context_requirement）都能直接命中。
+  const pickRequirement = (m: ChatMessage, req: { id: string; title: string }) => {
+    setPickedRequirement(req.id);
+    const original = messages[iBefore(messages, m)]?.content?.trim() || "";
+    const composed = original && !original.includes(req.title)
+      ? `为「${req.title}」${original}`
+      : original || `为「${req.title}」继续`;
+    void send(composed, { ...(context ?? {}), requirementId: req.id, title: req.title });
+  };
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -80,10 +94,43 @@ export function ChatPanel({
                 <div className={`rounded-2xl px-3 py-2 text-sm whitespace-pre-wrap ${m.role === "user" ? "bg-primary text-primary-foreground rounded-br-sm" : "bg-muted/60 rounded-bl-sm"}`}>
                   {m.content}
                 </div>
-                {m.actionResult?.kind && !["confirm", "cancelled"].includes(m.actionResult.kind) && (
+                {m.actionResult?.kind && !["confirm", "cancelled", "requirement_picker", "error"].includes(m.actionResult.kind) && (
                   <div className="flex items-center gap-1 text-[10px] text-emerald-600">
                     <CheckCircle2 className="w-3 h-3" /> 已执行：{actionLabel(m.actionResult.kind)}
                     {typeof m.actionResult.error === "string" && <span className="text-rose-600">· {m.actionResult.error}</span>}
+                    {m.actionResult.kind === "chat" && Array.isArray(m.actionResult.changedFiles) && m.actionResult.changedFiles.length > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        · 实际改动 {m.actionResult.changedFiles.length} 个文件
+                      </span>
+                    )}
+                  </div>
+                )}
+                {m.actionResult?.kind === "requirement_picker" && i === messages.length - 1 && !loading && (
+                  <div className="rounded-xl border border-violet-300/60 bg-violet-50/50 dark:bg-violet-950/20 dark:border-violet-900/50 p-2 space-y-1">
+                    <div className="flex items-center gap-1.5 text-[11px] text-violet-700 dark:text-violet-300 px-1 pb-0.5">
+                      <ClipboardList className="w-3.5 h-3.5" /> 请选择要操作的需求：
+                    </div>
+                    <div className="max-h-44 overflow-auto space-y-0.5">
+                      {((m.actionResult.requirements as { id: string; title: string; status?: string }[]) || []).map((r) => (
+                        <button
+                          key={r.id}
+                          disabled={!!pickedRequirement}
+                          className={`w-full flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                            pickedRequirement === r.id
+                              ? "bg-primary/10 border border-primary/40"
+                              : "border border-transparent hover:bg-muted"
+                          }`}
+                          onClick={() => pickRequirement(m, r)}
+                        >
+                          <ClipboardList className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                          <span className="flex-1 min-w-0 truncate text-xs font-medium">{r.title}</span>
+                          {r.status && (
+                            <span className="shrink-0 text-[9px] text-muted-foreground/70 border rounded px-1 py-0.5">{statusLabel(r.status)}</span>
+                          )}
+                          <ChevronRight className="w-3.5 h-3.5 text-muted-foreground/50 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
                 {m.actionResult?.kind === "confirm" && !m.actionResult.error && !loading && i === messages.length - 1 && (
@@ -178,8 +225,32 @@ function actionLabel(kind: string): string {
     prototype: "原型",
     prototypeExit: "原型定稿",
     file: "文件",
+    delete: "删除",
+    gitcommit: "提交推送",
     devserver: "运行",
     none: "对话",
   };
   return labels[kind] ?? kind;
+}
+
+/** picker 消息之前最近的一条用户消息（合成重发文案时取原话）。 */
+function iBefore(messages: ChatMessage[], target: ChatMessage): number {
+  const idx = messages.indexOf(target);
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (messages[i].role === "user") return i;
+  }
+  return -1;
+}
+
+/** 需求状态徽标文案（与需求管理页一致的中性短词）。 */
+function statusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    draft: "草稿",
+    reviewing: "评审中",
+    approved: "已评审",
+    in_progress: "进行中",
+    done: "已完成",
+    rejected: "已驳回",
+  };
+  return labels[status] ?? status;
 }

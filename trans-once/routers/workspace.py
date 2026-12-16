@@ -122,6 +122,23 @@ def git_diff(
         raise _bad_request(exc)
 
 
+@router.get("/workspace/git-worktree-diff")
+def git_worktree_diff(
+    tenant_id: str,
+    path: str = Query(...),
+    staged: bool = Query(default=False),
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """工作区未提交改动的 unified diff（GitPanel 变更列表点击文件查看改动）。"""
+    load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, user, root)
+    try:
+        return workspace_git.worktree_diff(base, path, staged)
+    except ValueError as exc:
+        raise _bad_request(exc)
+
+
 @router.get("/workspace/git-range-diff")
 def git_range_diff(
     tenant_id: str,
@@ -200,7 +217,7 @@ def git_branch_checkout(
     except ValueError as exc:
         raise _bad_request(exc)
     log_activity(ctx, "workspace.git_branch_checkout", {"name": body.get("name")})
-    return {"ok": True, **workspace_git.branches(base), "entries": workspace_git.git_status(base).get("entries", {})}
+    return {"ok": True, **workspace_git.branches(base), **workspace_git.git_status(base)}
 
 
 @router.post("/workspace/git-branch-delete")

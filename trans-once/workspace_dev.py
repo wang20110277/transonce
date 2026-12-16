@@ -61,7 +61,10 @@ def status(workdir: Path) -> dict:
 
 
 def start(workdir: Path, command: str) -> dict:
-    """启动（幂等）：同一目录已有 server 直接返回状态。
+    """启动（幂等 + 接管）：同目录已有平台进程直接复用；否则先探测目录内
+    **外部** dev server（用户在终端 / Agent 会话里自己跑的）——命中就接管
+    （记录 PID/端口，stop 可停），绝不另起进程制造端口冲突（Vite 会因端口
+    占用自动换端口，预览就错乱了）。
 
     command 必须是白名单成员；不传端口参数（见模块头），端口靠日志解析 +
     端口扫描发现。启动即返回 starting，前端轮询 status 拿 running/port。"""
@@ -79,6 +82,11 @@ def start(workdir: Path, command: str) -> dict:
                 return current
             # 已停：清理旧记录后允许重启。
             _processes.pop(key, None)
+
+        # 外部 dev server 接管：该目录下用户已自己跑起来的服务直接复用。
+        adopted = _adopt_external(workdir)
+        if adopted:
+            return _adopted_status(adopted)
 
         launcher, *rest = command.split()
         proc = subprocess.Popen(
@@ -104,16 +112,132 @@ def start(workdir: Path, command: str) -> dict:
         return _live_status(entry)
 
 
-def stop(workdir: Path) -> dict:
-    """停止单个目录的 dev server（幂等：未运行也返回 stopped）。"""
+def _adopted_status(adopted: dict) -> dict:
+    """外部接管服务的状态返回结构（running + adopted 标记）。"""
+    return {
+        "status": "running",
+        "port": adopted["port"],
+        "pid": adopted["pid"],
+        "command": None,
+        "ready": True,
+        "returnCode": None,
+        "logTail": None,
+        "adopted": True,
+    }
+
+
+def status(workdir: Path) -> dict:
+    """指定工作目录的 dev server 状态（无则尝试探测外部进程后返回）。"""
     key = str(workdir)
     with _process_lock:
         entry = _processes.get(key)
         if not entry:
+            # 无平台记录：探测该目录的外部 dev server（status 轮询的兜底，
+            # start 已在入口接管，这里覆盖「先打开工作台后自己起服务」的场景）。
+            adopted = _adopt_external(workdir)
+            if adopted:
+                return _adopted_status(adopted)
             return _stopped_status()
-        _terminate(entry)
-        _processes.pop(key, None)
+        current = _live_status(entry)
+        # 托管进程已死：退回外部探测（可能用户手动 kill 后又在终端重启了）。
+        if current["status"] == "stopped":
+            _processes.pop(key, None)
+            adopted = _adopt_external(workdir)
+            if adopted:
+                return _adopted_status(adopted)
+        return current
+
+
+def stop(workdir: Path) -> dict:
+    """停止单个目录的 dev server（幂等：未运行也返回 stopped）。
+
+    外部接管的服务同样能停——终止的是监听端口的进程树（SIGTERM）。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if entry:
+            _terminate(entry)
+            _processes.pop(key, None)
+            return _stopped_status()
+        # 无平台记录：探测并停掉外部 dev server（「停掉服务器」语义闭环）。
+        adopted = _adopt_external(workdir)
+        if adopted:
+            _terminate_pid_tree(adopted["pid"])
+            return _stopped_status()
         return _stopped_status()
+
+
+# --- 外部 dev server 接管 ------------------------------------------------
+
+
+def _adopt_external(workdir: Path) -> dict | None:
+    """探测工作目录下**非平台拉起**的 dev server 并登记接管。
+
+    识别规则（三步收紧，杜绝误杀/误配）：
+    1. lsof 列出常见 dev 端口段的监听进程；
+    2. 逐个查进程的 cwd（lsof -p），必须等于本工作目录（同项目的服务）；
+    3. 端口探活通过。
+
+    命中 → 登记 {pid, port}（非 Popen 托管，探活判活），返回登记项；
+    未命中 → None。平台已有同目录托管进程时由调用方先行短路，不会到这。"""
+    try:
+        listing = subprocess.run(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],  # noqa: S603 — 固定 argv
+            capture_output=True, timeout=5, check=False, text=True,
+        )
+    except Exception:  # noqa: BLE001 — lsof 不可用/超时：无外部进程可接管
+        return None
+    if listing.returncode != 0:
+        return None
+    # realpath 归一：macOS /tmp ↔ /private/tmp 符号链接会让「传入路径」
+    # 与「lsof 报的 cwd」前缀不一致，必须两边都归一后再比。
+    key = str(Path(os.path.realpath(workdir)))
+    want = set(range(3000, 3005)) | {5173, 5174, 8080} | set(range(3300, 3303))
+    for line in listing.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 9:
+            continue
+        # name 形如 127.0.0.1:3000（[8]）；(LISTEN) 被 split 分到 [9]。
+        name = parts[8]
+        if ":" not in name:
+            continue
+        try:
+            port = int(name.rsplit(":", 1)[1])
+        except ValueError:
+            continue
+        if port not in want:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        # 校验监听进程的工作目录 == 本工作目录（realpath 归一后比较）。
+        try:
+            cwd_proc = subprocess.run(
+                ["lsof", "-a", "-p", str(pid), "-d", "cwd"],  # noqa: S603 — 固定 argv
+                capture_output=True, timeout=5, check=False, text=True,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        for cwd_line in (cwd_proc.stdout or "").splitlines()[1:]:
+            fields = cwd_line.split()
+            # 行形态：COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+            if len(fields) >= 9 and fields[3] == "cwd":
+                try:
+                    cwd_real = str(Path(os.path.realpath(fields[-1])))
+                except Exception:  # noqa: BLE001
+                    continue
+                if cwd_real == key and _probe(port):
+                    return {"pid": pid, "port": port}
+    return None
+
+
+def _terminate_pid_tree(pid: int) -> None:
+    """终止外部进程（SIGTERM 直发 PID；非平台子进程无进程组句柄）。"""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def stop_all() -> None:

@@ -5,7 +5,7 @@ import { FileCode2, Save, X, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
 
-export function Editor({ tid, path, onClose, root }: { tid: string; path: string | null; onClose: () => void; root?: string }) {
+export function Editor({ tid, path, onClose, root, reloadKey = 0 }: { tid: string; path: string | null; onClose: () => void; root?: string; /** 变化时强制重新拉取磁盘内容（Agent 覆盖写入当前打开文件时触发） */ reloadKey?: number }) {
   const [content, setContent] = useState("");
   const [original, setOriginal] = useState("");
   const [truncated, setTruncated] = useState(false);
@@ -25,7 +25,7 @@ export function Editor({ tid, path, onClose, root }: { tid: string; path: string
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
-  }, [tid, path, root]);
+  }, [tid, path, root, reloadKey]);
 
   const dirty = content !== original;
 

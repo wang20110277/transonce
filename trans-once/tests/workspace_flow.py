@@ -175,6 +175,12 @@ def main() -> int:
     run_prototype_checks()
     run_prototype_iteration_checks()
     run_runserver_checks()
+    run_delete_checks()
+    run_worktree_diff_checks()
+    run_requirement_picker_checks()
+    run_chat_snapshot_checks()
+    run_adopt_checks()
+    run_gitcommit_checks()
 
     total = passed + len(failed)
     print(f"\nworkspace_flow: {passed}/{total} passed")
@@ -262,7 +268,7 @@ def run_git_checks() -> None:
     check("rename old path not an entry", "old-name.txt" not in parsed["entries"])
     detached = wgit.parse_porcelain_z(b"# branch.head (detached)\x00")
     check("detached head surfaced", detached["branch"] == "(detached)")
-    check("empty payload is inert", wgit.parse_porcelain_z(b"") == {"branch": None, "entries": {}})
+    check("empty payload is inert", wgit.parse_porcelain_z(b"") == {"branch": None, "entries": {}, "letters": {}})
 
     print("\n[git: real repository and degradation]")
     repo = Path(tempfile.mkdtemp(prefix="workspace-git-"))
@@ -280,16 +286,34 @@ def run_git_checks() -> None:
     (repo / "to-stage.txt").write_text("s", encoding="utf-8")
     _git("add", "to-stage.txt")                                       # 已暂存
     (repo / "fresh.txt").write_text("f", encoding="utf-8")            # 未跟踪
+    # 嵌套未跟踪文件：默认 status 会折叠成一条 dir/ 记录，-uall 需逐个列出。
+    (repo / "nested").mkdir()
+    (repo / "nested" / "inner.txt").write_text("n", encoding="utf-8")
+    (repo / "nested" / "deep").mkdir()
+    (repo / "nested" / "deep" / "leaf.txt").write_text("l", encoding="utf-8")
     status = wgit.git_status(repo)
     check("real repo branch is a name", bool(status["branch"]) and status["branch"] != "(detached)", str(status["branch"]))
     check("modified detected", status["entries"].get("committed.txt") == "modified")
     check("staged detected", status["entries"].get("to-stage.txt") == "staged")
     check("untracked detected", status["entries"].get("fresh.txt") == "untracked")
+    check("untracked dir expanded to files", status["entries"].get("nested/inner.txt") == "untracked", str(status["entries"]))
+    check("nested untracked dir not collapsed", "nested" not in status["entries"], str(status["entries"]))
+    check("deep untracked file listed individually", status["entries"].get("nested/deep/leaf.txt") == "untracked", str(status["entries"]))
+    # 字母状态码：前端 VSCode 风格徽标的数据源。
+    check("untracked letter is U", status["letters"].get("fresh.txt") == "U", str(status.get("letters")))
+    check("staged letter is A", status["letters"].get("to-stage.txt") == "A", str(status.get("letters")))
+    check("modified letter is M", status["letters"].get("committed.txt") == "M", str(status.get("letters")))
+    check("nested untracked letter is U", status["letters"].get("nested/inner.txt") == "U", str(status.get("letters")))
+    # 删除的已跟踪文件：D 徽标 + modified 分类。
+    (repo / "committed.txt").unlink()
+    del_status = wgit.git_status(repo)
+    check("deleted file letter is D", del_status["letters"].get("committed.txt") == "D", str(del_status.get("letters")))
+    (repo / "committed.txt").write_text("v3", encoding="utf-8")  # 还原，不影响后续用例
     empty_dir = Path(tempfile.mkdtemp(prefix="workspace-git-empty-"))
-    check("non-repo dir degrades to empty status", wgit.git_status(empty_dir) == {"branch": None, "entries": {}})
+    check("non-repo dir degrades to empty status", wgit.git_status(empty_dir) == {"branch": None, "entries": {}, "letters": {}})
     with patch.object(wgit.subprocess, "run", side_effect=FileNotFoundError("no git")):
         check("missing git binary degrades to empty status",
-              wgit.git_status(repo) == {"branch": None, "entries": {}})
+              wgit.git_status(repo) == {"branch": None, "entries": {}, "letters": {}})
 
     # 路由端点：git-status 挂在 workspace.read 之后
     from fastapi import FastAPI
@@ -852,7 +876,16 @@ def run_runserver_checks() -> None:
     check("run phrase routed to runserver", orch.classify("帮我跑起来") == "runserver")
     check("npm phrase routed to runserver", orch.classify("npm run dev 跑一下") == "runserver")
     check("stop phrase routed to runserver", orch.classify("停掉服务器") == "runserver")
+    # 用户高频白话（曾掉进 chat → Agent 自主摸索 180s 超时）：
+    check("local preview phrase routed", orch.classify("本地预览效果") == "runserver")
+    check("preview effect phrase routed", orch.classify("预览一下") == "runserver")
+    check("check preview phrase routed", orch.classify("看下预览") == "runserver")
+    check("see effect phrase routed", orch.classify("看看效果") == "runserver")
+    check("stop service phrase routed", orch.classify("停止服务") == "runserver")
+    check("close preview phrase routed", orch.classify("关闭预览") == "runserver")
     check("plain chat not hijacked", orch.classify("帮我写个登录页") == "chat")
+    check("prototype phrase not hijacked", orch.classify("生成一个登录页原型") == "prototype")
+    check("code phrase not hijacked", orch.classify("为需求生成代码") == "code")
 
     class _Ctx:
         tenant = {"id": TENANT}
@@ -905,6 +938,406 @@ def run_runserver_checks() -> None:
     check("stop action kind is devserver", result.get("kind") == "devserver")
     check("stopped status surfaced", result.get("status") == "stopped")
     check("dev stopped activity logged", any(e[0] == "workspace.dev_stopped_by_chat" for e in events))
+
+
+def run_requirement_picker_checks() -> None:
+    """需求歧义时返回选择器数据（前端渲染点选卡片，不再只靠文字点名）。"""
+    from unittest.mock import patch
+
+    import orchestration as orch
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    print("\n[requirement picker: ambiguous requirements]")
+
+    def _db_stub(sql, params=None):
+        if "COUNT(*)" in sql:
+            return {"c": 3}
+        if "FROM requirements" in sql:
+            return [
+                {"id": "r1", "title": "官网改版", "status": "approved"},
+                {"id": "r2", "title": "小程序登录", "status": "draft"},
+                {"id": "r3", "title": "数据看板", "status": "approved"},
+            ]
+        return None
+
+    with patch.object(orch.db, "fetch_one", _db_stub), \
+         patch.object(orch.db, "fetch_all", _db_stub):
+        pick = orch._requirement_missing_reply(_Ctx(), "生成代码", "code")
+    check("picker result kind", pick["result"].get("kind") == "requirement_picker", str(pick["result"].get("kind")))
+    check("picker carries pending intent", pick["result"].get("pendingIntent") == "code")
+    check("picker lists all requirements", len(pick["result"].get("requirements") or []) == 3)
+    check("picker item shape", pick["result"]["requirements"][0] == {"id": "r1", "title": "官网改版", "status": "approved"})
+    check("reply still guides with title example", "官网改版" in pick["reply"], pick["reply"])
+
+    print("\n[requirement picker: no requirements]")
+    with patch.object(orch.db, "fetch_one", lambda sql, params=None: {"c": 0}):
+        pick = orch._requirement_missing_reply(_Ctx(), "生成代码", "code")
+    check("empty tenant gives plain error", pick["result"].get("kind") == "error", str(pick["result"].get("kind")))
+    check("empty reply mentions requirement management", "需求管理" in pick["reply"], pick["reply"])
+
+    print("\n[requirement picker: title in message still hits]")
+    rows = [
+        {"id": "r1", "title": "官网改版", "status": "approved"},
+        {"id": "r2", "title": "小程序登录", "status": "draft"},
+    ]
+    with patch.object(orch.db, "fetch_all", lambda sql, params=None: rows):
+        req = orch._context_requirement(_Ctx(), "为「官网改版」生成代码", {})
+    check("explicit title resolves without picker", req and req["id"] == "r1", str(req))
+
+    with patch.object(orch.db, "fetch_all", lambda sql, params=None: rows):
+        req = orch._context_requirement(_Ctx(), "生成代码", {})
+    check("ambiguous message without title stays None", req is None, str(req))
+
+    with patch.object(orch.db, "fetch_all", lambda sql, params=None: rows[:1]):
+        req = orch._context_requirement(_Ctx(), "生成代码", {})
+    check("single requirement auto-selected", req and req["id"] == "r1", str(req))
+
+    print("\n[requirement picker: context requirementId wins]")
+    with patch.object(orch.db, "fetch_one", lambda sql, params=None: {"id": "r2", "title": "小程序登录", "status": "draft"}), \
+         patch.object(orch.db, "fetch_all", lambda sql, params=None: rows):
+        req = orch._context_requirement(_Ctx(), "随便说点啥", {"requirementId": "r2"})
+    check("context requirementId resolves", req and req["id"] == "r2", str(req))
+
+
+def run_adopt_checks() -> None:
+    """外部 dev server 接管：已在终端跑着的服务直接复用，不再另起进程。"""
+    import subprocess as sp
+    import time as _time
+
+    import workspace_dev as wdev
+
+    print("\n[adopt: external server detected and reused]")
+    tmp = Path(tempfile.mkdtemp(prefix="adopt-"))
+    (tmp / "package.json").write_text("{}", encoding="utf-8")
+    # 真实起一个监听 3000 的「外部服务」（python http.server，cwd=工作目录）。
+    proc = sp.Popen(
+        [sys.executable, "-m", "http.server", "3000", "--bind", "127.0.0.1"],
+        cwd=str(tmp), stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+    )
+    try:
+        _time.sleep(0.8)
+        result = wdev.start(tmp, "npm run dev")
+        check("external server adopted", result.get("adopted") is True and result.get("status") == "running", str(result))
+        check("adopted port discovered", result.get("port") == 3000, str(result.get("port")))
+        check("adopted has pid", isinstance(result.get("pid"), int) and result["pid"] > 0, str(result.get("pid")))
+        # 重复 start 仍复用（幂等，且不杀外部进程）。
+        again = wdev.start(tmp, "npm run dev")
+        check("repeat start keeps adoption", again.get("adopted") is True and again.get("port") == 3000, str(again))
+        check("external process still alive", proc.poll() is None)
+        # status 同样识别为 running（无平台托管记录路径）。
+        st = wdev.status(tmp)
+        check("status reports adopted running", st.get("status") == "running" and st.get("port") == 3000, str(st))
+
+        # stop 能停掉外部进程。
+        stopped = wdev.stop(tmp)
+        check("stop returns stopped", stopped.get("status") == "stopped", str(stopped))
+        _time.sleep(0.5)
+        check("external process terminated by stop", proc.poll() is not None, str(proc.poll()))
+
+        # 停掉后再 status：回到 stopped（无残留接管记录）。
+        st2 = wdev.status(tmp)
+        check("status back to stopped after stop", st2.get("status") == "stopped", str(st2))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+
+    print("\n[adopt: other-directory server not adopted]")
+    other = Path(tempfile.mkdtemp(prefix="adopt-other-"))
+    (other / "package.json").write_text("{}", encoding="utf-8")
+    proc2 = sp.Popen(
+        [sys.executable, "-m", "http.server", "3002", "--bind", "127.0.0.1"],
+        cwd=str(other), stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+    )
+    try:
+        _time.sleep(0.8)
+        # 目标目录是 tmp（无服务），3002 属于 other 目录 → 不接管，
+        # 但会正常走平台启动（starting）——这里只验证「没误配 3002 端口」。
+        result = wdev.start(other, "npm run dev")  # other 有服务 → 接管
+        check("other dir server adopted on its own dir", result.get("adopted") is True and result.get("port") == 3002, str(result))
+        # 而 tmp 目录（服务已停）不会被 other 的服务污染。
+        st = wdev.status(tmp)
+        check("different dir not contaminated", st.get("status") == "stopped" or st.get("port") != 3002, str(st))
+    finally:
+        if proc2.poll() is None:
+            proc2.terminate()
+
+
+def run_chat_snapshot_checks() -> None:
+    """chat 分支 git 快照对比：真实变更 → changedFiles；无变更/非仓库 → 空。"""
+    import subprocess
+    from unittest.mock import patch
+
+    import orchestration as orch
+
+    print("\n[chat snapshot: changed entries diff]")
+    before = {"branch": "main", "entries": {"a.txt": "modified", "b.txt": "untracked"}}
+    after = {
+        "branch": "main",
+        "entries": {"a.txt": "modified", "b.txt": "staged", "new.css": "untracked"},
+    }
+    changed = orch._chat_git_diff_entries(before, after)
+    paths = sorted(c["path"] for c in changed)
+    check("new + status-changed files detected", paths == ["b.txt", "new.css"], str(changed))
+    check("unchanged file not reported", all(c["path"] != "a.txt" for c in changed), str(changed))
+    check("no-change round gives empty", orch._chat_git_diff_entries(before, before) == [])
+    check("non-repo after gives empty", orch._chat_git_diff_entries(before, None) == [])
+    # Agent 提交后（before 有 after 无）不算工作区变更。
+    after_commit = {"branch": "main", "entries": {"new.css": "untracked"}}
+    check("committed-away entries ignored", orch._chat_git_diff_entries(before, after_commit) == [{"path": "new.css", "status": "untracked"}])
+
+    print("\n[chat snapshot: real repo]")
+    tmp = Path(tempfile.mkdtemp(prefix="chat-snap-"))
+
+    def _git(*args: str):
+        subprocess.run(["git", "-C", str(tmp), *args], check=True, capture_output=True, timeout=15)
+
+    _git("init", "-q")
+    _git("config", "user.email", "t@local")
+    _git("config", "user.name", "t")
+    (tmp / "a.txt").write_text("v1", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "init")
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp):
+        snap = orch._chat_git_snapshot(_Ctx(), "")
+    check("snapshot on clean repo", snap and snap.get("branch") and not snap.get("entries"), str(snap))
+
+    (tmp / "a.txt").write_text("v2", encoding="utf-8")  # Agent「改文件」
+    (tmp / "new.css").write_text("body{}", encoding="utf-8")
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp):
+        snap2 = orch._chat_git_snapshot(_Ctx(), "")
+    changed = orch._chat_git_diff_entries(snap, snap2)
+    check("mutation round detected both files",
+          sorted(c["path"] for c in changed) == ["a.txt", "new.css"], str(changed))
+    check("mutation status classified",
+          {"a.txt": "modified", "new.css": "untracked"} == {c["path"]: c["status"] for c in changed}, str(changed))
+
+    empty = Path(tempfile.mkdtemp(prefix="chat-snap-empty-"))
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: empty):
+        check("non-repo snapshot is None", orch._chat_git_snapshot(_Ctx(), "") is None)
+
+
+def run_gitcommit_checks() -> None:
+    """gitcommit 意图：「提交推送代码」走普通 git（非显式不绑需求）。"""
+    import subprocess
+    from unittest.mock import patch
+
+    import orchestration as orch
+
+    print("\n[gitcommit: classify routing]")
+    check("commit-and-push phrase routed to gitcommit", orch.classify("提交并推送代码") == "gitcommit")
+    check("push code routed to gitcommit", orch.classify("推送代码") == "gitcommit")
+    check("commit only routed to gitcommit", orch.classify("git commit 一下") == "gitcommit")
+    check("english commit and push routed", orch.classify("commit and push please") == "gitcommit")
+    check("plain codegen still routed to code", orch.classify("为需求生成代码") == "code")
+    check("pipeline phrase not hijacked", orch.classify("跑一遍流水线") == "pipeline")
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    events: list[tuple] = []
+
+    def _fake_activity(ctx, type_, payload=None, **kw):
+        events.append((type_, payload or {}))
+
+    print("\n[gitcommit: plain flow without requirement]")
+    tmp = Path(tempfile.mkdtemp(prefix="gitcommit-plain-"))
+
+    def _git(*args: str):
+        subprocess.run(["git", "-C", str(tmp), *args], check=True, capture_output=True, timeout=15)
+
+    _git("init", "-q")
+    _git("config", "user.email", "t@local")
+    _git("config", "user.name", "t")
+    (tmp / "a.txt").write_text("hello", encoding="utf-8")
+
+    # 非显式：无 requirementId、消息不含任何需求标题 → 普通提交，不弹选择器。
+    with patch.object(orch.db, "fetch_all", lambda sql, params=None: [
+        {"id": "r1", "title": "官网改版", "status": "approved"},
+        {"id": "r2", "title": "小程序登录", "status": "draft"},
+    ]), patch.object(orch.db, "fetch_one", lambda sql, params=None: None), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_gitcommit(_Ctx(), "提交并推送代码", {})
+    check("plain commit kind", result.get("kind") == "gitcommit", str(result.get("kind")))
+    check("plain commit not bound to requirement", result.get("requirementId") is None, str(result.get("requirementId")))
+    check("plain commit reply mentions no-requirement hint", "未关联需求" in reply, reply)
+    check("plain commit local summary returned", bool(result.get("summary")), str(result.get("summary")))
+    check("plain commit activity logged without requirement",
+          any(e[0] == "workspace.git_committed" and e[1].get("requirementId") is None for e in events))
+    # 未配置 origin：提示而不是失败。
+    check("no remote gives hint not failure", "未配置 origin" in reply or "origin" in reply, reply)
+
+    print("\n[gitcommit: empty worktree rejected]")
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch.db, "fetch_all", lambda sql, params=None: []), \
+         patch.object(orch.db, "fetch_one", lambda sql, params=None: None):
+        try:
+            orch._handle_gitcommit(_Ctx(), "提交并推送代码", {})
+            check("clean tree raises", False, "no raise")
+        except ValueError as e:
+            check("clean tree raises", "没有变更" in str(e), str(e))
+
+    print("\n[gitcommit: explicit requirement prefixes subject]")
+    (tmp / "b.txt").write_text("second", encoding="utf-8")
+    with patch.object(orch.db, "fetch_all", lambda sql, params=None: [
+        {"id": "r1", "title": "官网改版", "status": "approved"},
+    ]), patch.object(orch.db, "fetch_one", lambda sql, params=None: None), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_gitcommit(_Ctx(), "为「官网改版」提交并推送代码", {})
+    check("explicit requirement bound", result.get("requirementId") == "r1", str(result.get("requirementId")))
+    check("explicit requirement prefixes subject", (result.get("subject") or "").startswith("「官网改版」"), str(result.get("subject")))
+    check("explicit requirement reply mentions link", "关联需求「官网改版」" in reply, reply)
+    log = subprocess.run(["git", "-C", str(tmp), "log", "--pretty=format:%s", "-n", "1"],
+                         capture_output=True, timeout=10).stdout.decode()
+    check("commit message carries requirement prefix", log.startswith("「官网改版」"), log)
+
+    print("\n[gitcommit: context requirementId counts as explicit]")
+    (tmp / "c.txt").write_text("third", encoding="utf-8")
+    with patch.object(orch.db, "fetch_one", lambda sql, params=None: {"id": "r2", "title": "小程序登录", "status": "draft"}), \
+         patch.object(orch.db, "fetch_all", lambda sql, params=None: []), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_gitcommit(_Ctx(), "提交并推送代码", {"requirementId": "r2"})
+    check("context requirementId bound", result.get("requirementId") == "r2", str(result.get("requirementId")))
+    check("context requirement prefixes subject", (result.get("subject") or "").startswith("「小程序登录」"), str(result.get("subject")))
+
+    print("\n[gitcommit: quoted message becomes subject]")
+    (tmp / "d.txt").write_text("fourth", encoding="utf-8")
+    with patch.object(orch.db, "fetch_all", lambda sql, params=None: []), \
+         patch.object(orch.db, "fetch_one", lambda sql, params=None: None), \
+         patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        _, result = orch._handle_gitcommit(_Ctx(), "提交并推送代码「修复登录跳转」", {})
+    check("quoted subject extracted", result.get("subject") == "修复登录跳转", str(result.get("subject")))
+
+    print("\n[gitcommit: non-repo rejected with guidance]")
+    empty = Path(tempfile.mkdtemp(prefix="gitcommit-empty-"))
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: empty), \
+         patch.object(orch.db, "fetch_all", lambda sql, params=None: []), \
+         patch.object(orch.db, "fetch_one", lambda sql, params=None: None):
+        try:
+            orch._handle_gitcommit(_Ctx(), "提交并推送代码", {})
+            check("non-repo raises", False, "no raise")
+        except ValueError as e:
+            check("non-repo raises", "git 仓库" in str(e), str(e))
+
+
+def run_delete_checks() -> None:
+    """delete 意图：聊天区删除文件/目录（路由 + 真实落盘 + 越界/缺失拒绝）。"""
+    from unittest.mock import patch
+
+    import orchestration as orch
+
+    print("\n[delete: classify routing]")
+    check("delete dir phrase routed to delete", orch.classify("删除 test 目录") == "delete")
+    check("delete file phrase routed to delete", orch.classify("删掉 readme.md") == "delete")
+    check("remove subpath routed to delete", orch.classify("移除 src/old.py") == "delete")
+    check("english delete routed to delete", orch.classify("delete test dir") == "delete")
+    check("run test still routed to test", orch.classify("run test") == "test")
+    check("bare 'test' path no longer hijacked to test", orch.classify("test 目录") == "chat")
+
+    class _Ctx:
+        tenant = {"id": TENANT}
+        user = USER
+
+    events: list[tuple] = []
+
+    def _fake_activity(ctx, type_, payload=None, **kw):
+        events.append((type_, payload or {}))
+
+    tmp = Path(tempfile.mkdtemp(prefix="delete-intent-"))
+    (tmp / "test").mkdir()
+    (tmp / "readme.md").write_text("hello", encoding="utf-8")
+
+    print("\n[delete: handler removes entries on disk]")
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_delete(_Ctx(), "删除 test 目录")
+    check("dir actually deleted", not (tmp / "test").exists())
+    check("action kind is delete", result.get("kind") == "delete")
+    check("path returned", result.get("path") == "test", str(result.get("path")))
+    check("reply confirms deletion", "已删除" in reply, reply)
+    check("delete activity logged", any(e[0] == "workspace.entry_deleted" and e[1].get("path") == "test" for e in events))
+
+    with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp), \
+         patch.object(orch, "log_activity", _fake_activity):
+        reply, result = orch._handle_delete(_Ctx(), "删掉 readme.md")
+    check("file actually deleted", not (tmp / "readme.md").exists())
+    check("file delete kind is delete", result.get("kind") == "delete")
+
+    print("\n[delete: missing target rejected safely]")
+    try:
+        with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp):
+            orch._handle_delete(_Ctx(), "删除")
+        check("missing target raises", False, "no raise")
+    except ValueError as e:
+        check("missing target raises", "指明" in str(e), str(e))
+
+    try:
+        with patch.object(orch.workspace_fs, "workspace_root", lambda t, u: tmp):
+            orch._handle_delete(_Ctx(), "删除 ghost.md")
+        check("deleting missing entry raises", False, "no raise")
+    except ValueError as e:
+        check("deleting missing entry raises", "不存在" in str(e), str(e))
+
+
+def run_worktree_diff_checks() -> None:
+    """worktree_diff：未提交改动（modified/staged/untracked）的 unified diff。"""
+    import subprocess
+
+    import workspace_git as wgit
+
+    print("\n[worktree diff: uncommitted changes]")
+    repo = Path(tempfile.mkdtemp(prefix="worktree-diff-"))
+
+    def _git(*args: str):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=15)
+
+    _git("init", "-q")
+    _git("config", "user.email", "t@local")
+    _git("config", "user.name", "t")
+    (repo / "tracked.txt").write_text("line1\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "init")
+
+    # 1. modified：已跟踪文件的工作区改动（未暂存）
+    (repo / "tracked.txt").write_text("line1\nline2\n", encoding="utf-8")
+    r = wgit.worktree_diff(repo, "tracked.txt", staged=False)
+    check("modified worktree diff shows added line", "+line2" in r["diff"], r["diff"])
+
+    # 2. staged：暂存的新文件 → 完整新增 + new file 头
+    (repo / "staged-new.txt").write_text("brand new\n", encoding="utf-8")
+    _git("add", "staged-new.txt")
+    r = wgit.worktree_diff(repo, "staged-new.txt", staged=True)
+    check("staged new file diff shows content", "+brand new" in r["diff"], r["diff"])
+    check("staged new file diff has new-file header", "new file" in r["diff"], r["diff"])
+
+    # 3. untracked：未跟踪文件 → 整文件新增 diff
+    (repo / "untracked.txt").write_text("hello untracked\n", encoding="utf-8")
+    r = wgit.worktree_diff(repo, "untracked.txt", staged=False)
+    check("untracked file diff shows full content", "+hello untracked" in r["diff"], r["diff"])
+
+    # 4. 无暂存改动的文件 staged=True → 空 diff
+    r = wgit.worktree_diff(repo, "tracked.txt", staged=True)
+    check("no staged change gives empty diff", r["diff"] == "", repr(r["diff"]))
+
+    # 5. 越界路径拒绝
+    try:
+        wgit.worktree_diff(repo, "../evil.txt", False)
+        check("traversal rejected", False, "no raise")
+    except ValueError as e:
+        check("traversal rejected", "非法" in str(e), str(e))
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -468,7 +468,10 @@ def chat_reply(
     hist = "\n".join(f"{m['role']}: {m['content']}" for m in (history or [])[-8:])
     # cwd = 对话工作目录（本地工作台选的目录）：Agent 在用户项目里执行。
     text = run_agent_text(
-        system + "\n请用简洁中文回答，必要时给出可执行的下一步。",
+        system + "\n请用简洁中文回答，必要时给出可执行的下一步。"
+        "\n\n重要约束：凡是在回复中声称修改/创建/删除了文件，必须已通过"
+        "文件写入工具真实落盘——绝不虚构未发生的文件改动；没有实际写盘"
+        "就明说「我还没有实际修改文件」。",
         f"对话历史：\n{hist}\n\n用户：{message}",
         p,
         json_only=False,
