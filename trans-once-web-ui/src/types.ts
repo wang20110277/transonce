@@ -683,7 +683,8 @@ export type WorkbenchFile = {
 
 /** dev server 运行状态（本地工作台「运行」预览真实前端项目）。 */
 export type DevServerStatus = {
-  status: "starting" | "running" | "stopped";
+  /** installing = 依赖缺失自动安装中（装完自动拉起 dev server）。 */
+  status: "installing" | "starting" | "running" | "stopped";
   port: number | null;
   pid: number | null;
   command: string | null;

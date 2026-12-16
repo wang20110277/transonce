@@ -78,14 +78,14 @@ export function Preview({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [devActivateKey]);
 
-  // starting 期间轮询直到 running / stopped。
+  // starting / installing 期间轮询直到 running / stopped（安装是分钟级，降频轮询）。
   useEffect(() => {
-    if (!tid || !root || !dev || dev.status !== "starting") return;
+    if (!tid || !root || !dev || (dev.status !== "starting" && dev.status !== "installing")) return;
     const timer = setInterval(() => {
       api.workspace.devStatus(tid, root)
         .then((s) => setDev(s))
         .catch(() => {});
-    }, 1000);
+    }, dev.status === "installing" ? 3000 : 1000);
     return () => clearInterval(timer);
   }, [tid, root, dev?.status, dev?.port]);
 
@@ -165,12 +165,12 @@ export function Preview({
           <div className="relative flex items-center shrink-0">
             <Button
               variant="ghost" size="sm" className="h-6 px-2 text-[11px]"
-              disabled={!tid || !root || devBusy || dev?.status === "starting"}
+              disabled={!tid || !root || devBusy || dev?.status === "starting" || dev?.status === "installing"}
               title={root ? "启动 dev server 并预览（npm run dev）" : "先在左上角选择本机工作目录"}
               onClick={startDev}
             >
-              {devBusy || dev?.status === "starting" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-              {dev?.status === "starting" ? "启动中…" : "运行"}
+              {devBusy || dev?.status === "starting" || dev?.status === "installing" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              {dev?.status === "installing" ? "装依赖中…" : dev?.status === "starting" ? "启动中…" : "运行"}
             </Button>
             <button
               className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground/70 hover:text-foreground shrink-0"
@@ -224,6 +224,12 @@ export function Preview({
       {dev?.status === "starting" && (
         <div className="mx-2 my-1 text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1 flex items-center gap-1.5">
           <Loader2 className="w-3 h-3 animate-spin" /> 正在启动 dev server（首次冷启动可能需要十几秒）…
+        </div>
+      )}
+
+      {dev?.status === "installing" && (
+        <div className="mx-2 my-1 text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1 flex items-center gap-1.5">
+          <Loader2 className="w-3 h-3 animate-spin" /> 未检测到 node_modules，正在自动安装依赖（npm install，冷装可能需要几分钟）…
         </div>
       )}
 

@@ -84,6 +84,21 @@ ${body}`, {status, headers: {'content-type': 'text/html; charset=utf-8'}});
 const LOADING_HTML = `<div style="text-align:center"><div class="spin"></div>
 <p>正在连接 TransOnce 后端<br><code>${BACKEND}</code></p></div>`;
 
+// 自主构建进行中的提示页（前端产物缺失 → 自动 npm run build）。
+const BUILDING_HTML = `<div style="text-align:center">
+<h1 style="font-size:18px;margin:0 0 8px">正在构建前端产物</h1>
+<p>未检测到 <code>${path.basename(webRoot)}/index.html</code>，正在自动执行构建<br>
+<code>cd trans-once-web-ui && npm run build</code></p>
+<div class="spin"></div>
+<p style="color:#a1a1aa;font-size:12px">构建完成后自动进入应用…</p></div>`;
+
+// 自主构建失败的引导页：给出原因与手动命令。
+const BUILD_FAIL_HTML = (reason, log) => `<div style="text-align:center;max-width:560px;padding:0 16px">
+<h1 style="font-size:18px;margin:0 0 8px">前端构建失败</h1>
+<p>${reason}</p><p>请手动构建后重试：<code>cd trans-once-web-ui && npm run build</code></p>
+${log ? `<pre style="text-align:left;background:#27272a;border-radius:6px;padding:10px;font-size:11px;white-space:pre-wrap;word-break:break-all">${log
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;')}</pre>` : ''}</div>`;
+
 // 后端未就绪时的引导页：自动轮询健康检查，恢复后跳回应用。
 const ERROR_HTML = `<div style="text-align:center">
 <h1 style="font-size:18px;margin:0 0 8px">无法连接后端</h1>
@@ -102,6 +117,68 @@ async function backendUp() {
   } catch {
     return false;
   }
+}
+
+// --- 前端产物自主构建 -------------------------------------------------------
+// 产物（dist/index.html）缺失时，不直接停在报错页：先探测前端项目结构
+// （package.json 的 build 脚本 + vite 输出目录 + node_modules），确认可
+// 自主构建后自动执行 npm run build，成功则继续正常启动。
+const webUiDir = path.join(repoRoot, 'trans-once-web-ui');
+
+function distReady() {
+  return fs.existsSync(path.join(webRoot, 'index.html'));
+}
+
+/** 读项目结构判断能否自主构建：build 脚本存在、依赖已装、能定位输出目录。 */
+function detectBuildable() {
+  const pkgPath = path.join(webUiDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) return {ok: false, reason: '找不到前端项目（trans-once-web-ui/package.json）'};
+  let pkg;
+  try {
+    pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  } catch {
+    return {ok: false, reason: '前端 package.json 解析失败'};
+  }
+  const buildScript = pkg.scripts && pkg.scripts.build;
+  if (!buildScript) return {ok: false, reason: '前端项目缺少 build 脚本'};
+  // vite/webpack 的输出目录都从 config 里读；找不到就按惯例用 dist。
+  let outDir = 'dist';
+  for (const cfg of ['vite.config.ts', 'vite.config.js', 'webpack.config.js']) {
+    const p = path.join(webUiDir, cfg);
+    if (!fs.existsSync(p)) continue;
+    const text = fs.readFileSync(p, 'utf8');
+    const m = text.match(/outDir['"]?\s*[:=]\s*['"]([^'"]+)['"]/);
+    if (m) { outDir = m[1]; break; }
+  }
+  if (outDir !== path.basename(webRoot)) {
+    return {ok: false, reason: `构建输出目录（${outDir}）与加载目录（${path.basename(webRoot)}）不一致`};
+  }
+  const hasDeps = fs.existsSync(path.join(webUiDir, 'node_modules'));
+  return {ok: true, needInstall: !hasDeps, buildScript, outDir};
+}
+
+/** 执行自主构建；npm 依赖缺失时先 install。返回 {ok, log}。 */
+async function buildWebUi(buildable) {
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const run = (args) => new Promise((resolve) => {
+    const child = spawn(npm, args, {cwd: webUiDir, shell: false});
+    let log = '';
+    const onChunk = (d) => { log += d.toString(); };
+    child.stdout && child.stdout.on('data', onChunk);
+    child.stderr && child.stderr.on('data', onChunk);
+    child.on('error', (err) => resolve({code: -1, log: `${log}\n${err}`}));
+    child.on('close', (code) => resolve({code, log}));
+  });
+  let step = '';
+  if (buildable.needInstall) {
+    step = 'npm install ';
+    const install = await run(['install', '--no-audit', '--no-fund']);
+    if (install.code !== 0) return {ok: false, log: `${step}失败（exit ${install.code}）\n${install.log}`};
+  }
+  step = 'npm run build ';
+  const build = await run(['run', 'build']);
+  const ok = build.code === 0 && distReady();
+  return {ok, log: `${step}${ok ? '成功' : `失败（exit ${build.code}）`}\n${(build.log || '').split('\n').slice(-8).join('\n')}`};
 }
 
 // 可选：启动时拉起仓库内的后端脚本（本机 conda 环境方式，见 trans-once/start.sh）。
@@ -129,6 +206,8 @@ function installDevPreviewCorsHook() {
 function handleApp(req) {
   const p = decodeURIComponent(new URL(req.url).pathname);
   if (p === '/__desktop/loading') return page(LOADING_HTML);
+  if (p === '/__desktop/building') return page(BUILDING_HTML);
+  if (p === '/__desktop/build-fail') return buildFailResponse;
   if (p === '/__desktop/error') return page(ERROR_HTML);
   if (p === '/__desktop/health') {
     return backendUp().then((ok) => new Response(JSON.stringify({ok}), {headers: {'content-type': 'application/json'}}));
@@ -139,6 +218,10 @@ function handleApp(req) {
 }
 
 let win = null;
+
+// 构建失败页内容动态生成（含构建日志）；不能模块级缓存 Response（body 流
+// 一次性），存 HTML 字符串按请求现建。
+let buildFailResponse = null;
 
 function openExternal(url) {
   if (/^https?:\/\//.test(url)) shell.openExternal(url);
@@ -295,6 +378,23 @@ async function boot() {
     });
   }
   if (DEV) return win.loadURL(DEV_URL);
+
+  // 产物缺失 → 先看前端项目结构，能自主构建就构建（打包态 resources 只读，
+  // 只在开发运行时对仓库 dist/ 生效）。
+  if (!distReady() && !app.isPackaged) {
+    const buildable = detectBuildable();
+    if (!buildable.ok) {
+      buildFailResponse = page(BUILD_FAIL_HTML(buildable.reason, ''), 500);
+      return win.loadURL('app://local/__desktop/build-fail');
+    }
+    await win.loadURL('app://local/__desktop/building');
+    const result = await buildWebUi(buildable);
+    if (!result.ok) {
+      buildFailResponse = page(BUILD_FAIL_HTML('自动构建未成功，日志摘录如下：', result.log), 500);
+      return win.loadURL('app://local/__desktop/build-fail');
+    }
+    console.log('web-ui auto-built:', result.log.split('\n')[0]);
+  }
 
   await win.loadURL('app://local/__desktop/loading');
   const deadline = Date.now() + BOOT_TIMEOUT_MS;

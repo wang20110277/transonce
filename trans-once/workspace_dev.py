@@ -38,6 +38,8 @@ ALLOWED_START_COMMANDS = ("npm run dev", "npm start", "yarn dev", "pnpm dev")
 
 # 启动到 ready 的宽限（秒）：冷启动（workspace 脚本 + 依赖加载）偶尔较慢。
 READY_TIMEOUT_SECONDS = 90.0
+# 依赖自动安装的超时（秒）：冷装大 monorepo 可能到分钟级。
+INSTALL_TIMEOUT_SECONDS = 300.0
 # 启动日志上限（字节）：滚存，防失控脚本拖垮内存。
 STARTUP_LOG_MAX_BYTES = 512 * 1024
 # 日志尾部诊断保留量（字节）：进程异常退出时带回问题现场。
@@ -48,16 +50,57 @@ _PORT_RE = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\]):(\d{4,5})")
 _process_lock = threading.Lock()
 # key = workdir（锚定后的绝对路径）→ 进程条目。
 _processes: dict[str, dict] = {}
+# key = workdir → 依赖自动安装任务（install 是分钟级操作，不能卡住 start()
+# 的 HTTP 调用；状态轮询从这读安装进度）。
+_installs: dict[str, dict] = {}
 
 
-def status(workdir: Path) -> dict:
-    """指定工作目录的 dev server 状态（无则 stopped）。"""
+def _needs_install(workdir: Path) -> bool:
+    """依赖未装判定：node_modules 缺失（monorepo 根与选定目录任一有
+    package.json 且无 node_modules 即需安装）。npm workspaces 的依赖
+    提升在根 node_modules，选定目录可能是子包，两处都查。"""
+    if not (workdir / "package.json").exists():
+        return False
+    if (workdir / "node_modules").exists():
+        return False
+    # 选定目录无 node_modules：monorepo 根（向上找 workspaces 声明）装过也算。
+    for parent in [workdir, *workdir.parents]:
+        pkg = parent / "package.json"
+        if not pkg.exists():
+            continue
+        try:
+            text = pkg.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if '"workspaces"' in text:
+            return not (parent / "node_modules").exists()
+    return True
+
+
+def _run_install(workdir: Path, command: str = "npm run dev") -> None:
+    """后台跑 npm install，进度写 _installs 供 status 轮询。"""
     key = str(workdir)
     with _process_lock:
-        entry = _processes.get(key)
-        if not entry:
-            return _stopped_status()
-        return _live_status(entry)
+        entry = _installs.get(key)
+        if entry and entry.get("running"):
+            return
+        _installs[key] = {"running": True, "ok": None, "log": "", "command": command, "started_at": time.time()}
+    try:
+        proc = subprocess.run(
+            ["npm", "install", "--no-audit", "--no-fund"],  # noqa: S603 — argv 白名单命令
+            cwd=str(workdir), capture_output=True, text=True, timeout=INSTALL_TIMEOUT_SECONDS,
+            env={**os.environ, "PATH": _node_dir_on_path()},
+        )
+        ok = proc.returncode == 0
+        log = (proc.stdout or "") + (proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        ok = False
+        log = f"npm install 超时（{INSTALL_TIMEOUT_SECONDS}s）"
+    except Exception as exc:  # noqa: BLE001 — 安装失败要带回原因而不是炸掉 start
+        ok = False
+        log = f"npm install 执行失败：{exc}"
+    with _process_lock:
+        _installs[key] = {"running": False, "ok": ok, "log": log, "command": command, "started_at": time.time()}
 
 
 def start(workdir: Path, command: str) -> dict:
@@ -84,9 +127,26 @@ def start(workdir: Path, command: str) -> dict:
             _processes.pop(key, None)
 
         # 外部 dev server 接管：该目录下用户已自己跑起来的服务直接复用。
+        # 优先于依赖安装判断——服务都已经在跑，装依赖没有意义。
         adopted = _adopt_external(workdir)
         if adopted:
             return _adopted_status(adopted)
+
+        # 依赖未装：先自动 npm install（dev server 没依赖会秒退）。安装是
+        # 分钟级操作，起后台线程并立即返回 installing 状态；装完由 status
+        # 轮询发现后自动拉起 dev server（见 status()），一次「启动并预览」
+        # 无感闭环。
+        install = _installs.get(key)
+        if _needs_install(workdir) and not (install and install.get("running")):
+            # 判定以磁盘现状为准：node_modules 又被删了（用户清理/切分支），
+            # 即使内存里记着「装成功过」也要重装；install 记录只用于避免
+            # 同一时刻重复起安装任务。
+            threading.Thread(target=_run_install, args=(workdir, command), daemon=True).start()
+            return {
+                "status": "installing",
+                "port": None, "pid": None, "command": command,
+                "ready": False, "returnCode": None, "logTail": None,
+            }
 
         launcher, *rest = command.split()
         proc = subprocess.Popen(
@@ -127,11 +187,37 @@ def _adopted_status(adopted: dict) -> dict:
 
 
 def status(workdir: Path) -> dict:
-    """指定工作目录的 dev server 状态（无则尝试探测外部进程后返回）。"""
+    """指定工作目录的 dev server 状态（无则尝试探测外部进程后返回）。
+
+    依赖自动安装阶段返回 installing（带安装日志尾部）；安装完成后无托管
+    进程时自动拉起 dev server（start 发起的一次安装，轮询侧闭环）。"""
     key = str(workdir)
     with _process_lock:
+        install = _installs.get(key)
+        if install and install.get("running"):
+            return {
+                "status": "installing", "port": None, "pid": None, "command": None,
+                "ready": False, "returnCode": None,
+                "logTail": (install.get("log") or "")[-LOG_TAIL_BYTES:],
+            }
         entry = _processes.get(key)
         if not entry:
+            # 安装刚完成：锁外调 start 自动拉起 dev server（start 内部也要拿
+            # _process_lock——持锁重入会死锁，status 端点会被挂死）。start
+            # 内部会重新按磁盘现状判定依赖（装完又被删的场景走重装路径）。
+            if install and install.get("ok") is True:
+                resume_command = install.get("command") or "npm run dev"
+                _process_lock.release()
+                try:
+                    return start(workdir, resume_command)
+                finally:
+                    _process_lock.acquire()
+            if install and install.get("ok") is False:
+                return {
+                    "status": "stopped", "port": None, "pid": None, "command": None,
+                    "ready": False, "returnCode": None,
+                    "logTail": f"依赖自动安装失败：\n{(install.get('log') or '')[-LOG_TAIL_BYTES:]}",
+                }
             # 无平台记录：探测该目录的外部 dev server（status 轮询的兜底，
             # start 已在入口接管，这里覆盖「先打开工作台后自己起服务」的场景）。
             adopted = _adopt_external(workdir)
