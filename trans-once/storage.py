@@ -9,9 +9,9 @@ Object keys follow `tenants/{tenant_id}/artifacts/{artifact_id}/{filename}` —
 tenant isolation comes from the key prefix plus server-side access checks in
 the router (never from bucket boundaries, and never from client-side links).
 
-配置来源（`_runtime()`）：集成配置页落库的激活端点优先；没有落库配置时
-回退 .env 的 MINIO_*（存量部署零变化）。DB 配置变化后调用方需
-`reset_client()` 重建缓存客户端。
+配置来源（`_runtime()`）：只认集成配置页落库的**激活端点**（platform_settings
+storage 段，密钥加密存库）；未配置激活端点时直接报 StorageError，不再回退
+.env。DB 配置变化后调用方需 `reset_client()` 重建缓存客户端。
 
 All errors surface as `StorageError` so callers can map them to 5xx without
 importing minio internals.
@@ -22,13 +22,7 @@ import logging
 from typing import BinaryIO, Iterator
 from urllib.parse import urlsplit
 
-from config import (
-    MINIO_ACCESS_KEY,
-    MINIO_BUCKET,
-    MINIO_ENDPOINT,
-    MINIO_PRESIGN_SECONDS,
-    MINIO_SECRET_KEY,
-)
+from config import MINIO_PRESIGN_SECONDS
 
 log = logging.getLogger("transonce.storage")
 
@@ -38,31 +32,23 @@ class StorageError(RuntimeError):
 
 
 def _runtime() -> dict:
-    """Resolve the active runtime config: DB (integrations page) over .env.
+    """解析运行时配置：只认集成页落库的激活端点。
 
-    Returns {"endpoint": http(s)://… or host:port, "accessKey", "secretKey",
-    "bucket"}. The DB probe never raises — a broken settings row falls back
-    to the env config instead of taking artifact upload down with it.
+    Returns {"endpoint": "http(s)://host:port", "accessKey", "secretKey",
+    "bucket"}。无激活端点 / 激活端点不完整 / 落库行损坏 → StorageError
+    （明确报「到集成页配置」，不静默回退任何环境变量）。
     """
-    try:
-        import storage_config
+    import storage_config
 
-        active = storage_config.active_endpoint()
-        if active and active.get("endpoint") and active.get("accessKey"):
-            scheme = "https" if active.get("useTls") else "http"
-            return {
-                "endpoint": f"{scheme}://{active['endpoint']}",
-                "accessKey": active["accessKey"],
-                "secretKey": active["secretKey"],
-                "bucket": active.get("bucket") or MINIO_BUCKET,
-            }
-    except Exception as e:  # noqa: BLE001 - settings row is best-effort
-        log.warning("storage settings probe failed, falling back to env: %s", e)
+    active = storage_config.active_endpoint()
+    if not (active and active.get("endpoint") and active.get("accessKey")):
+        raise StorageError("对象存储未配置——请在「集成配置」页添加并激活 MinIO 端点")
+    scheme = "https" if active.get("useTls") else "http"
     return {
-        "endpoint": MINIO_ENDPOINT,
-        "accessKey": MINIO_ACCESS_KEY,
-        "secretKey": MINIO_SECRET_KEY,
-        "bucket": MINIO_BUCKET,
+        "endpoint": f"{scheme}://{active['endpoint']}",
+        "accessKey": active["accessKey"],
+        "secretKey": active["secretKey"],
+        "bucket": active.get("bucket") or "transonce",
     }
 
 
@@ -74,14 +60,14 @@ def _parse_endpoint(endpoint: str) -> tuple[str, bool]:
     """
     endpoint = (endpoint or "").strip()
     if not endpoint:
-        raise StorageError("MINIO_ENDPOINT 未配置")
+        raise StorageError("对象存储端点为空")
     if "://" in endpoint:
         parts = urlsplit(endpoint)
         if parts.scheme not in ("http", "https"):
-            raise StorageError(f"MINIO_ENDPOINT 协议不支持: {endpoint}")
+            raise StorageError(f"对象存储端点协议不支持: {endpoint}")
         host = parts.netloc or parts.hostname
         if not host:
-            raise StorageError(f"MINIO_ENDPOINT 缺少主机: {endpoint}")
+            raise StorageError(f"对象存储端点缺少主机: {endpoint}")
         return host, parts.scheme == "https"
     return endpoint, False
 
@@ -121,13 +107,19 @@ def reset_client() -> None:
 
 def ensure_bucket() -> bool:
     """Idempotently create the configured bucket. Returns True on success,
-    False when the store is unreachable (startup must stay non-fatal)."""
+    False when the store is unreachable (startup must stay non-fatal).
+
+    未配置激活端点（StorageError）同样返回 False，但日志点明原因——启动
+    不能因为没配置就挂掉，错误留到真正上传/下载时抛给用户。"""
     try:
         c = client()
         if not c.bucket_exists(_bucket()):
             c.make_bucket(_bucket())
             log.info("created MinIO bucket %s", _bucket())
         return True
+    except StorageError as e:
+        log.warning("MinIO not configured: %s", e)
+        return False
     except Exception as e:  # noqa: BLE001 - health probe, never fatal
         log.warning("MinIO bucket check failed: %s", e)
         return False

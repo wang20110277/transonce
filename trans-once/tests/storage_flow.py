@@ -206,6 +206,37 @@ def main() -> int:
             except storage.StorageError:
                 check(f"endpoint {bad!r} rejected", True)
 
+        print("\n[storage: runtime requires a stored active endpoint]")
+        # 配置只认集成页落库的激活端点——无配置 / 残缺端点一律 StorageError
+        # 引导到集成配置页，绝不回退 .env。
+        import storage_config
+
+        good = {"endpoint": "10.0.0.9:9000", "accessKey": "ak", "secretKey": "sk",
+                "bucket": "b", "useTls": True}
+        with patch.object(storage_config, "active_endpoint", lambda: good):
+            rt = storage._runtime()
+        check("runtime builds from stored endpoint",
+              rt == {"endpoint": "https://10.0.0.9:9000", "accessKey": "ak",
+                     "secretKey": "sk", "bucket": "b"}, str(rt))
+        empty_bucket = {**good, "bucket": ""}
+        with patch.object(storage_config, "active_endpoint", lambda: empty_bucket):
+            rt = storage._runtime()
+        check("empty bucket falls back to transonce default", rt["bucket"] == "transonce")
+        for label, active in (
+            ("no active endpoint", None),
+            ("incomplete endpoint", {"endpoint": "", "accessKey": "ak"}),
+            ("endpoint without accessKey", {"endpoint": "h:1", "accessKey": ""}),
+        ):
+            with patch.object(storage_config, "active_endpoint", lambda a=active: a):
+                try:
+                    storage._runtime()
+                    check(f"runtime rejects {label}", False, "no raise")
+                except storage.StorageError as e:
+                    check(f"runtime rejects {label}", "集成配置" in str(e), str(e))
+        # ensure_bucket 未配置时返回 False（启动不挂），而非静默成功。
+        with patch.object(storage_config, "active_endpoint", lambda: None):
+            check("ensure_bucket false when unconfigured", storage.ensure_bucket() is False)
+
         print("\n[upload: filename validation]")
         payload = b"offline-artifact-bytes"
         # `.` / `..` / 过长名被 400 拒绝；带分隔符的名字被 basename 净化成单段

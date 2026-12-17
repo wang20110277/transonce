@@ -42,11 +42,8 @@ JENKINS_TIMEOUT_SECONDS = int(os.getenv("JENKINS_TIMEOUT_SECONDS", "15"))
 # 用户可在运行历史里点「同步状态」继续跟进。
 JENKINS_RUN_MAX_WAIT_SECONDS = int(os.getenv("JENKINS_RUN_MAX_WAIT_SECONDS", "300"))
 # --- MinIO object storage (uploaded artifacts) ---------------------------
-# Endpoint accepts a full URL or host:port; the scheme decides TLS.
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://127.0.0.1:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin123")
-MINIO_BUCKET = os.getenv("MINIO_BUCKET", "transonce")
+# 端点/密钥/桶一律在「集成配置」页落库管理（platform_settings storage 段，
+# 密钥加密存库）——.env 不再有 MINIO_ENDPOINT/ACCESS_KEY/SECRET_KEY/BUCKET。
 # 单个制品文件的上传上限（字节），默认 2 GiB。
 MINIO_MAX_ARTIFACT_BYTES = int(os.getenv("MINIO_MAX_ARTIFACT_BYTES", "2147483648"))
 # 下载预签名 URL 的有效期（秒）。

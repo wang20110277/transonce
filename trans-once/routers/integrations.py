@@ -7,7 +7,8 @@ ci.manage），存储端点属于平台级设置（超管，同 /api/auth/settin
 - gitlab_connections / jenkins_connections：同租户同类型最多一条 is_active；
   业务页面（代码仓库浏览、流水线绑定）默认使用激活的那条；
 - MinIO 端点存 platform_settings（storage 段），activeEndpoint 指定当前
-  端点；无落库配置时 storage.py 回退 .env（见 storage_config.py）。
+  端点。storage 运行时**只认**落库的激活端点——未配置时上传/下载直接
+  报错引导到本页，不再回退 .env。
 """
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from psycopg2.extras import Json
@@ -80,10 +81,7 @@ def list_integrations(tenant_id: str, user: dict = Depends(get_current_user)):
         endpoints_payload = {
             "endpoints": endpoints,
             "activeEndpoint": row.get("activeEndpoint"),
-            "envFallback": {
-                "endpoint": _env_storage_summary(),
-                "inUse": not row.get("activeEndpoint"),
-            },
+            "configured": bool(row.get("activeEndpoint")),
         }
     return {
         "gitlab": [serializers.gitlab_connection(r) for r in gitlab],
@@ -96,12 +94,6 @@ def list_integrations(tenant_id: str, user: dict = Depends(get_current_user)):
             "storage": ctx.is_super_admin,
         },
     }
-
-
-def _env_storage_summary() -> str | None:
-    from config import MINIO_ENDPOINT
-
-    return MINIO_ENDPOINT or None
 
 
 # --- 激活切换 --------------------------------------------------------------

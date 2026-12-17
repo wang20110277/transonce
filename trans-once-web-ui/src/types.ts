@@ -479,7 +479,8 @@ export type IntegrationsSummary = {
   storage: {
     endpoints: StorageEndpoint[];
     activeEndpoint: string | null;
-    envFallback: { endpoint: string | null; inUse: boolean };
+    /** 是否已有激活端点（false = 未配置，制品上传/下载会直接报错）。 */
+    configured: boolean;
   } | null;
   executionMode: string;
   canManage: { gitlab: boolean; jenkins: boolean; storage: boolean };

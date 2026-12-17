@@ -1,7 +1,7 @@
 import { useEffect, useState, type FC, type ReactNode } from "react";
 import {
   Gitlab, Server, Database, Plus, Pencil, Trash2, Loader2, RefreshCw,
-  CheckCircle2, Zap, Boxes, ShieldAlert, ExternalLink,
+  CheckCircle2, Zap, Boxes, ShieldAlert, ExternalLink, TriangleAlert,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -327,8 +327,7 @@ const StorageSection: FC<{
             对象存储（MinIO）
           </h2>
           <p className="text-[11px] text-muted-foreground mt-1 ml-8.5">
-            制品文件的上传/下载走激活端点；未配置时回退 .env 环境变量
-            {storage?.envFallback?.inUse && storage.envFallback.endpoint ? `（当前使用 ${storage.envFallback.endpoint}）` : ""}。
+            制品文件的上传/下载只走激活端点；未配置激活端点时相关功能将直接报错并引导到本页。
           </p>
         </div>
         {canManage && (
@@ -341,11 +340,7 @@ const StorageSection: FC<{
         <EmptyState
           icon={Database}
           title="还没有落库的存储端点"
-          description={
-            storage.envFallback?.endpoint
-              ? `当前使用 .env 配置（${storage.envFallback.endpoint}）${storage.envFallback.inUse ? "，处于生效中" : ""}。`
-              : "尚未配置对象存储。"
-          }
+          description="尚未配置对象存储——制品上传/下载、工作区发布等能力不可用，请添加并激活端点。"
         />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
@@ -381,6 +376,12 @@ const StorageSection: FC<{
               </Card>
             );
           })}
+          {!storage.configured && (
+            <div className="lg:col-span-2 rounded-lg border border-amber-300/60 bg-amber-50/50 dark:bg-amber-950/20 dark:border-amber-800/50 px-3 py-2 text-xs text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
+              <TriangleAlert className="w-3.5 h-3.5 shrink-0" />
+              当前没有激活端点——制品上传/下载与工作区发布将报「对象存储未配置」，请激活上方任一端点。
+            </div>
+          )}
         </div>
       )}
     </section>

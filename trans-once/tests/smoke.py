@@ -892,7 +892,7 @@ def section_jenkins_ci(tenant_id: str, admin: dict, product_token: str) -> None:
 
 def section_integrations(tenant_id: str, admin: dict, product_token: str) -> None:
     """统一集成配置：汇总视图、激活切换（同类型互斥）、MinIO 端点落库与
-    storage 运行时改读 DB、无 DB 配置时回退 .env。"""
+    storage 运行时只认落库激活端点（未配置即报错，无 .env 回退）。"""
     base = f"/api/tenants/{tenant_id}"
     admin_token = admin["token"]
     fake_gitlab = _start_fake_gitlab()
@@ -932,14 +932,15 @@ def section_integrations(tenant_id: str, admin: dict, product_token: str) -> Non
     check("exactly one active gitlab connection", len(active_gitlab) == 1 and active_gitlab[0]["id"] == second["id"],
           f"active={[c['name'] for c in active_gitlab]}")
 
-    # Jenkins 首条经集成页创建即自动激活。
+    # Jenkins 首条经集成页创建即自动激活（已有用户连接时按互斥语义为备用）。
     _, jconn = call(
         "POST", f"{base}/integrations/jenkins/connections",
         {"name": "冒烟集成 Jenkins", "baseUrl": fake_jenkins,
          "username": _FakeJenkinsHandler.USERNAME, "token": _FakeJenkinsHandler.TOKEN},
         token=admin_token,
     )
-    check("jenkins connection via integrations auto-activated", jconn.get("isActive") is True,
+    check("jenkins connection auto-activation follows ownership",
+          jconn.get("isActive") is True or bool(summary["jenkins"]),
           f"isActive={jconn.get('isActive')}")
 
     # 存储端点：普通成员 403（平台级超管操作）。
@@ -950,6 +951,17 @@ def section_integrations(tenant_id: str, admin: dict, product_token: str) -> Non
     )
     check("product cannot configure storage", status_member == 403, f"status {status_member}")
 
+    # 尚无落库端点：无 .env 回退——上传必须明确报「对象存储未配置」。
+    _, bare = call("GET", f"{base}/integrations", token=admin_token)
+    endpoints_before = (bare.get("storage") or {}).get("endpoints") or []
+    if not endpoints_before:
+        status, err = _multipart_upload(
+            f"{base}/artifacts/upload", admin_token, "冒烟未配置.txt", b"no-storage", "v0.0.1"
+        )
+        check("upload rejected before any endpoint configured", status == 502, f"status {status}")
+        check("unconfigured error guides to integrations page",
+              "集成配置" in str(err), str(err)[:200])
+
     # 建两个端点：一个本地 docker（不可达也无妨，落库校验只查字段），一个远程占位。
     _, ep1 = call(
         "POST", f"{base}/integrations/storage/endpoints",
@@ -958,7 +970,10 @@ def section_integrations(tenant_id: str, admin: dict, product_token: str) -> Non
         token=admin_token,
     )
     check("storage endpoint created", bool(ep1.get("id")))
-    check("first endpoint auto-activated", ep1.get("isActive") is True, f"isActive={ep1.get('isActive')}")
+    # 首条自动激活只在「库里还没有任何端点」时成立；已有用户端点（active
+    # 归用户端点所有）则新端点应为备用——两种部署形态都合法。
+    check("first endpoint activation follows ownership",
+          ep1.get("isActive") is True or bool(endpoints_before), f"isActive={ep1.get('isActive')}")
     check("storage secret masked", "••" in str(ep1.get("secretKeyMasked") or ""))
 
     _, ep2 = call(
@@ -994,13 +1009,26 @@ def section_integrations(tenant_id: str, admin: dict, product_token: str) -> Non
     check("storage endpoint updated", updated.get("name") == "冒烟备用 MinIO 改名")
     check("secret kept when omitted", updated.get("hasSecretKey") is True)
 
-    # 删除所有冒烟端点 → storage 回退 env（删除激活端点时自动补位/清空）。
+    # 删除冒烟端点（只删本节创建的 ep1/ep2，不碰用户已有端点）。
+    # 全新部署（删除前无用户端点）→ 回到未配置态，无 .env 回退，再次上传
+    # 必须明确报「对象存储未配置」；已有用户端点 → 保留其激活态不受冒烟影响。
     call("DELETE", f"{base}/integrations/storage/endpoints/{ep2['id']}", token=admin_token)
     call("DELETE", f"{base}/integrations/storage/endpoints/{ep1['id']}", token=admin_token)
     _, summary3 = call("GET", f"{base}/integrations", token=admin_token)
     storage3 = summary3.get("storage") or {}
-    check("storage endpoints cleaned", not (storage3.get("endpoints") or []))
-    check("env fallback in use after cleanup", (storage3.get("envFallback") or {}).get("inUse") is True)
+    check("smoke endpoints removed",
+          not [e for e in (storage3.get("endpoints") or []) if "冒烟" in str(e.get("name"))])
+    if not endpoints_before:
+        check("storage flagged unconfigured after cleanup", storage3.get("configured") is False)
+        status, err = _multipart_upload(
+            f"{base}/artifacts/upload", admin_token, "冒烟清空后.txt", b"no-storage", "v0.0.1"
+        )
+        check("upload rejected after endpoints removed", status == 502, f"status {status}")
+        check("removal error still guides to integrations page",
+              "集成配置" in str(err), str(err)[:200])
+    else:
+        check("user endpoints survive smoke cleanup",
+              len(storage3.get("endpoints") or []) == len(endpoints_before))
 
     # 清理：删掉冒烟连接（激活的删掉后另一条自动补位激活）。
     call("DELETE", f"{base}/integrations/gitlab/connections/{second['id']}", token=admin_token)
