@@ -693,3 +693,20 @@ export type DevServerStatus = {
   returnCode: number | null;
   logTail: string | null;
 };
+
+/** 终端会话信息（后端持有 PTY；视图可拆卸重接同一个活 shell）。 */
+export type TerminalSessionInfo = {
+  id: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+  state: "running" | "exited";
+  exitCode: number | null;
+  createdAt: number;
+};
+
+/** 终端帧（长轮询协议）：snapshot 整屏回放 / output 增量 / exit 收尾。 */
+export type TerminalFrame =
+  | { type: "snapshot"; sequence: number; screen: string; truncated: boolean; info: TerminalSessionInfo }
+  | { type: "output"; sequence: number; data: string }
+  | { type: "exit"; sequence: number; info: TerminalSessionInfo | null };

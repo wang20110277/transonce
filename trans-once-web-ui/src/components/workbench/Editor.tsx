@@ -5,7 +5,7 @@ import { FileCode2, Save, X, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
 
-export function Editor({ tid, path, onClose, root, reloadKey = 0 }: { tid: string; path: string | null; onClose: () => void; root?: string; /** 变化时强制重新拉取磁盘内容（Agent 覆盖写入当前打开文件时触发） */ reloadKey?: number }) {
+export function Editor({ tid, path, onClose, root, reloadKey = 0, hidden = false }: { tid: string; path: string | null; onClose: () => void; root?: string; /** 变化时强制重新拉取磁盘内容（Agent 覆盖写入当前打开文件时触发） */ reloadKey?: number; /** keep-alive 隐藏（tab 切走）：DOM 保留不卸载，编辑状态/滚动位不丢 */ hidden?: boolean }) {
   const [content, setContent] = useState("");
   const [original, setOriginal] = useState("");
   const [truncated, setTruncated] = useState(false);
@@ -45,7 +45,7 @@ export function Editor({ tid, path, onClose, root, reloadKey = 0 }: { tid: strin
 
   if (!path) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center gap-2 text-muted-foreground">
+      <div hidden={hidden} className="flex-1 flex flex-col items-center justify-center gap-2 text-muted-foreground">
         <FileCode2 className="w-10 h-10 text-muted-foreground/40" />
         <p className="text-sm">在左侧文件树选择文件打开</p>
       </div>
@@ -53,7 +53,7 @@ export function Editor({ tid, path, onClose, root, reloadKey = 0 }: { tid: strin
   }
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col">
+    <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
       <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0">
         <FileCode2 className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
         <p className="text-xs font-medium truncate flex-1" title={path}>{path}</p>

@@ -45,6 +45,10 @@ async def lifespan(app: FastAPI):
     import workspace_dev
 
     workspace_dev.stop_all()
+    # 终端 PTY 同理：lifespan 退出时杀掉全部会话（幂等）。
+    import workspace_terminal
+
+    await workspace_terminal.stop_all()
 
 
 app = FastAPI(title="transonce", version="1.0.0", lifespan=lifespan)

@@ -38,6 +38,7 @@ export function Preview({
   refreshKey,
   root,
   devActivateKey = 0,
+  hidden = false,
 }: {
   tid: string;
   path: string | null;
@@ -45,6 +46,9 @@ export function Preview({
   root?: string;
   /** 聊天「启动并预览」激活信号（LocalWorkbench 递增）：收到即拉取 dev 状态。 */
   devActivateKey?: number;
+  /** keep-alive 隐藏（tab 切走）：iframe/dev 状态全保留——运行中的预览
+      应用切页签再切回不断（状态、HMR ws、路由位都在）。 */
+  hidden?: boolean;
 }) {
   const [html, setHtml] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -78,8 +82,10 @@ export function Preview({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [devActivateKey]);
 
-  // starting / installing 期间轮询直到 running / stopped（安装是分钟级，降频轮询）。
+  // 切走（hidden）时停 starting/running 期间的轮询定时器——回环只
+  // 巡检展示状态，不驱动进程；切回来巡检自恢复（effect 依赖 hidden）。
   useEffect(() => {
+    if (hidden) return;
     if (!tid || !root || !dev || (dev.status !== "starting" && dev.status !== "installing")) return;
     const timer = setInterval(() => {
       api.workspace.devStatus(tid, root)
@@ -87,10 +93,11 @@ export function Preview({
         .catch(() => {});
     }, dev.status === "installing" ? 3000 : 1000);
     return () => clearInterval(timer);
-  }, [tid, root, dev?.status, dev?.port]);
+  }, [tid, root, dev?.status, dev?.port, hidden]);
 
   // running 期间低频健康巡检（进程被手动 kill → 翻 stopped）。
   useEffect(() => {
+    if (hidden) return;
     if (!tid || !root || !dev || dev.status !== "running") return;
     const timer = setInterval(() => {
       api.workspace.devStatus(tid, root)
@@ -100,7 +107,7 @@ export function Preview({
         .catch(() => {});
     }, 8000);
     return () => clearInterval(timer);
-  }, [tid, root, dev?.status]);
+  }, [tid, root, dev?.status, hidden]);
 
   const startDev = () => {
     if (!tid || !root || devBusy) return;
@@ -137,7 +144,7 @@ export function Preview({
   const url = running ? `http://127.0.0.1:${dev.port}/` : null;
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col">
+    <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
       <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0">
         {running ? <Play className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : <Eye className="w-3.5 h-3.5 text-muted-foreground shrink-0" />}
         <p className="text-xs font-medium truncate flex-1" title={url ?? path ?? "运行"}>

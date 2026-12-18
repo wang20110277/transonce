@@ -6,6 +6,7 @@ import type {
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
   WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus,
   JenkinsConnection, JenkinsJob, IntegrationsSummary, StorageEndpointView,
+  TerminalSessionInfo, TerminalFrame,
 } from "../types";
 
 const BASE = "/api";
@@ -375,6 +376,20 @@ export const api = {
       post<DevServerStatus>(`${T(tid)}/workspace/dev/stop`, { root }),
     devLogs: (tid: string, root: string) =>
       get<{ log: string; port: number | null; status: string }>(`${T(tid)}/workspace/dev/logs?root=${encodeURIComponent(root)}`),
+    // 终端（PTY 会话 + 帧式长轮询；帧语义参考 sidebar 宿主终端服务）。
+    terminalList: (tid: string) =>
+      get<{ items: TerminalSessionInfo[]; maxSessions: number }>(`${T(tid)}/workspace/terminals`),
+    terminalOpen: (tid: string, root?: string, cols?: number, rows?: number) =>
+      post<{ sessionId: string; snapshot: TerminalFrame; info: TerminalSessionInfo }>(`${T(tid)}/workspace/terminals`, { root, cols, rows }),
+    terminalFrames: (tid: string, sid: string, opts?: { wait?: number; attach?: boolean }) =>
+      get<{ frames: TerminalFrame[]; info: TerminalSessionInfo | null }>(
+        `${T(tid)}/workspace/terminals/${encodeURIComponent(sid)}/frames?wait=${opts?.wait ?? 15}${opts?.attach ? "&attach=1" : ""}`),
+    terminalInput: (tid: string, sid: string, data: string) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/terminals/${encodeURIComponent(sid)}/input`, { data }),
+    terminalResize: (tid: string, sid: string, cols: number, rows: number) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/terminals/${encodeURIComponent(sid)}/resize`, { cols, rows }),
+    terminalClose: (tid: string, sid: string) =>
+      post<{ ok: boolean }>(`${T(tid)}/workspace/terminals/${encodeURIComponent(sid)}/close`, {}),
   },
 
   pipelines: {

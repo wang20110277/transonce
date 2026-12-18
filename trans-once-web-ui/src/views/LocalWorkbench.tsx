@@ -3,7 +3,7 @@
 // 「本地」= 平台服务器本机工作区；远程 DevOps 外壳不在此渲染，
 // 通过 onNavigate / onExit 跳回远程视图。
 import { useEffect, useMemo, useState } from "react";
-import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye, Upload, Loader2, FolderKanban, ChevronRight, ChevronDown, FolderOpen, ChevronUp, Home, FolderPlus, Trash2, Files, GitBranch, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye, Upload, Loader2, FolderKanban, ChevronRight, ChevronDown, FolderOpen, ChevronUp, Home, FolderPlus, Trash2, Files, GitBranch, PanelLeftClose, PanelLeftOpen, SquareTerminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Modal } from "../components/TeamSelect";
 import { ChatPanel } from "../components/chat/ChatPanel";
@@ -12,6 +12,7 @@ import { GitPanel } from "../components/workbench/GitPanel";
 import { DiffView, type DiffTarget } from "../components/workbench/DiffView";
 import { Editor } from "../components/workbench/Editor";
 import { Preview } from "../components/workbench/Preview";
+import { TerminalPanel } from "../components/workbench/TerminalPanel";
 import { api } from "../services/api";
 import { type ViewId } from "../lib/nav";
 import { useSession } from "../lib/session";
@@ -31,7 +32,7 @@ export function LocalWorkbench({
   const tid = tenant?.tenant.id ?? null;
   const session = useChatSession(tid);
   const { conversations, activeId, agent, newConversation, openConversation, refreshConversations, removeConversation, workdir, setWorkdir } = session;
-  const [tab, setTab] = useState<"editor" | "preview" | "diff">("editor");
+  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal">("editor");
   // diff 页签目标：单提交文件 diff 或 两提交间比较（Git 面板触发）。
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   // 文件树「历史」按钮 → GitPanel 打开文件提交历史（一次性请求）。
@@ -482,6 +483,13 @@ export function LocalWorkbench({
             >
               <Eye className="w-3.5 h-3.5" /> 预览
             </button>
+            <button
+              onClick={() => setTab("terminal")}
+              title={`终端（PTY）${workdir ? ` · ${workdir}` : " · 沙箱工作区"}`}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "terminal" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            >
+              <SquareTerminal className="w-3.5 h-3.5" /> 终端
+            </button>
           </div>
           <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠工作台（对话区占满窗口）" onClick={collapseStudio}>
             <PanelLeftClose className="w-4 h-4 rotate-180" />
@@ -583,18 +591,22 @@ export function LocalWorkbench({
             </div>
           </div>
           )}
-          {tab === "editor" ? (
-            <Editor tid={tid ?? ""} path={activePath} onClose={() => setActivePath(null)} root={workdir || undefined} reloadKey={editorReloadKey} />
-          ) : tab === "diff" ? (
-            <DiffView
-              tid={tid ?? ""}
-              target={diffTarget}
-              root={workdir || undefined}
-              onBack={() => setTab("editor")}
-            />
-          ) : (
-            <Preview tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
-          )}
+          {/* tab 页签区 keep-alive：条件渲染会卸载视图——预览 iframe（应用
+              状态/HMR ws）销毁、终端 xterm 重建、编辑器滚动位丢。改常驻 +
+              hidden 切换：DOM 与组件树全保留，切回即原样。 */}
+          <Editor hidden={tab !== "editor"} tid={tid ?? ""} path={activePath} onClose={() => setActivePath(null)} root={workdir || undefined} reloadKey={editorReloadKey} />
+          <DiffView
+            hidden={tab !== "diff"}
+            tid={tid ?? ""}
+            target={diffTarget}
+            root={workdir || undefined}
+            onBack={() => setTab("editor")}
+          />
+          {/* 终端区独立于文件面板存续：visible 由 tab 控制（隐藏时停轮询、
+              shell 照活；切回 attach 快照回放）。多会话标签由 TerminalPanel
+              内部管理——同一用户可并列多个活 shell，各自独立切/关。 */}
+          <TerminalPanel hidden={tab !== "terminal"} tid={tid ?? ""} root={workdir || ""} visible={tab === "terminal"} />
+          <Preview hidden={tab !== "preview"} tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
         </div>
       </section>
       )}

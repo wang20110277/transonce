@@ -9,6 +9,7 @@ workspace_fs 消毒锚定，ValueError 统一转 400。
 登录 + 有效租户成员（load_tenant_context 无权限点）；写/发布等敏感动作
 照常写 activity_events 审计。
 """
+import asyncio
 import os
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import workspace_dev
 import workspace_fs
 import workspace_git
 import workspace_publish
+import workspace_terminal
 from deps import get_current_user, load_tenant_context, log_activity
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}", tags=["workspace"])
@@ -556,3 +558,148 @@ def dev_logs(
     load_tenant_context(user, tenant_id)
     base = _resolve_local_root(tenant_id, user, root)
     return workspace_dev.logs(base)
+
+
+# --- 终端（本地工作台「终端」页签——PTY 会话 + 帧式长轮询） --------------------
+#
+# 模型参考 dsh-better-sidebar 的宿主终端服务：进程生命周期归后端，前端视图
+# 可拆卸重接（同 id 再拉帧即接回活 shell）；没有 WebSocket 就用长轮询——
+# 帧（snapshot/output/exit）语义与 WS 版本一致。
+
+
+def _terminal_cwd(tenant_id: str, user: dict, root: str | None) -> Path:
+    """终端工作目录：有本地白名单目录用之，否则沙箱工作区根。"""
+    value = (root or "").strip()
+    if value and value != "browse":
+        try:
+            resolved = workspace_fs.resolve_local_workdir(value)
+        except ValueError as exc:
+            raise _bad_request(exc)
+        if resolved is not None:
+            return resolved
+    return workspace_fs.workspace_root(tenant_id, str(user["id"]))
+
+
+def _own_terminal(session: "workspace_terminal.TerminalSession | None", tenant_id: str, user: dict) -> bool:
+    """会话存在且属于 (tenant, user)——会话 id 前缀即归属，双重校验不越权。"""
+    return session is not None and session.id.startswith(f"{tenant_id}:{user['id']}")
+
+
+@router.get("/workspace/terminals")
+def list_terminals(
+    tenant_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """当前用户的会话列表（终端 tab 栏恢复用——重开页面能看到活 shell）。"""
+    load_tenant_context(user, tenant_id)
+    items = [s.info() for s in workspace_terminal.sessions_of(tenant_id, str(user["id"]))]
+    return {"items": items, "maxSessions": workspace_terminal.max_sessions()}
+
+
+@router.post("/workspace/terminals")
+async def open_terminal(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """新开终端会话（起 PTY），返回首屏快照帧 + 会话信息。
+
+    async 是必须的：TerminalSession 的 add_reader 读监听要挂到运行中的
+    事件循环（同步路由跑在线程池里没有 loop，add_reader 会失败）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    cwd = _terminal_cwd(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    try:
+        cols = max(2, min(int(body.get("cols") or 120), 500))
+        rows = max(1, min(int(body.get("rows") or 30), 200))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "cols/rows 必须是整数")
+    try:
+        session = workspace_terminal.open_session(tenant_id, str(ctx.user["id"]), cwd, cols, rows)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.terminal_opened", {"cwd": str(cwd), "sessionId": session.id})
+    return {"sessionId": session.id, "snapshot": session.snapshot(), "info": session.info()}
+
+
+@router.get("/workspace/terminals/{sid}/frames")
+async def poll_frames(
+    tenant_id: str,
+    sid: str,
+    wait: float = Query(default=15, ge=0, le=30),
+    attach: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    """长轮询取帧：attach=1 前置快照帧（重接/重开标签），否则只给增量。
+
+    attach 且会话已有 pending 帧时不等满 wait——快照 + 存量一次带走，
+    视图重挂载（切 tab 回来）能立刻整屏回放，不用干等一个轮询周期。"""
+    load_tenant_context(user, tenant_id)
+    session = workspace_terminal.get(sid)
+    if not _own_terminal(session, tenant_id, user):
+        # 会话不存在/不属于本人：用 exit 帧告诉前端「终端已不在」。对应
+        # sidebar 的 missingTerminal 语义（不 404——帧协议内表达更顺）。
+        return {"frames": [{"type": "exit", "sequence": 0, "info": {"id": sid, "state": "exited", "exitCode": None}}], "info": None}
+    frames: list[dict] = []
+    if attach:
+        frames.append(session.snapshot())
+        # 快照已含 pending 帧的语料（同一环形缓冲），先落袋再继续等新帧。
+        if session.pending_count() > 0:
+            frames.extend(await session.frames(0))
+            return {"frames": frames, "info": session.info()}
+    frames.extend(await session.frames(wait))
+    return {"frames": frames, "info": session.info()}
+
+
+@router.post("/workspace/terminals/{sid}/input")
+def terminal_input(
+    tenant_id: str,
+    sid: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """写入终端输入（键击/粘贴，UTF-8 文本，上限 128KB/次）。"""
+    load_tenant_context(user, tenant_id)
+    session = workspace_terminal.get(sid)
+    if _own_terminal(session, tenant_id, user):
+        data = body.get("data")
+        if isinstance(data, str):
+            session.write(data)
+    return {"ok": True}
+
+
+@router.post("/workspace/terminals/{sid}/resize")
+def terminal_resize(
+    tenant_id: str,
+    sid: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """透传窗口尺寸（xterm fit 后调用，shell 重排提示符）。"""
+    load_tenant_context(user, tenant_id)
+    session = workspace_terminal.get(sid)
+    if _own_terminal(session, tenant_id, user):
+        try:
+            cols = int(body.get("cols") or 0)
+            rows = int(body.get("rows") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False}
+        if 2 <= cols <= 500 and 1 <= rows <= 200:
+            session.resize(cols, rows)
+    return {"ok": True}
+
+
+@router.post("/workspace/terminals/{sid}/close")
+async def terminal_close(
+    tenant_id: str,
+    sid: str,
+    user: dict = Depends(get_current_user),
+):
+    """显式关闭（杀 shell）——对应 sidebar 的「关 tab 才结束进程」契约。"""
+    ctx = load_tenant_context(user, tenant_id)
+    session = workspace_terminal.get(sid)
+    if not _own_terminal(session, tenant_id, user):
+        return {"ok": False}
+    closed = await workspace_terminal.close_session(sid)
+    if closed:
+        log_activity(ctx, "workspace.terminal_closed", {"sessionId": sid})
+    return {"ok": closed}

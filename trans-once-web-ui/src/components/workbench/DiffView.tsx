@@ -20,12 +20,15 @@ export function DiffView({
   target,
   root,
   onBack,
+  hidden = false,
 }: {
   tid: string;
   target: DiffTarget | null;
   root?: string;
   /** 返回编辑页签（或关闭）。 */
   onBack: () => void;
+  /** keep-alive 隐藏（tab 切走）：DOM 保留不卸载。 */
+  hidden?: boolean;
 }) {
   const [diff, setDiff] = useState<string>("");
   const [loading, setLoading] = useState(false);
@@ -48,11 +51,12 @@ export function DiffView({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onBack();
+      // ESC 只在差异页可见时生效（keep-alive 隐藏时不能全局抢键）。
+      if (e.key === "Escape" && !hidden) onBack();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onBack]);
+  }, [onBack, hidden]);
 
   if (!target) return null;
 
@@ -66,7 +70,7 @@ export function DiffView({
       : `${target.shaA.slice(0, 8)} ↔ ${target.shaB.slice(0, 8)}`;
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col bg-card">
+    <div hidden={hidden} className="flex-1 min-w-0 flex flex-col bg-card">
       {/* 头部：标题 + 提交 + 增删统计 + 返回 */}
       <div className="h-12 px-4 flex items-center gap-2.5 border-b shrink-0">
         <Button variant="ghost" size="icon" className="h-7 w-7" title="返回编辑（ESC）" onClick={onBack}>
