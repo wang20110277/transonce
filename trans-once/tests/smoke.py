@@ -36,7 +36,9 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-API = os.getenv("API_BASE", "http://localhost:9005").rstrip("/")
+API = os.getenv("API_BASE", "http://127.0.0.1:9005").rstrip("/")
+# 默认 127.0.0.1 而非 localhost：net_guard 把 loopback 视为内网地址，环境
+# 白名单登记的是 IP；localhost 会额外解析出 ::1（不在白名单）而被拦。
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@transonce.local")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 # Fixture accounts owned by this suite (kept across runs for idempotency).
@@ -345,35 +347,26 @@ def bootstrap(tenant_slug: str) -> tuple[str, str, str]:
 
 
 def ensure_delivery_fixtures(tenant_id: str, admin_token: str) -> None:
-    """Environments, monitor, GitLab catalog, project chain — idempotent."""
+    """Monitor, GitLab catalog, project chain — idempotent.
+
+    不再 seed「冒烟测试/生产环境」：环境是用户资产（本地工作台 SSH 面板
+    直接读它做登录），冒烟夹具不应往租户里塞假主机。告警/监控节按
+    「租户里恰好有环境」自适应：有就带上 environmentId 分支，没有就跳过
+    环境相关断言（environments 表空转不影响其余检查）。"""
     _, envs = call("GET", f"/api/tenants/{tenant_id}/environments", token=admin_token)
     by_name = {e["name"]: e for e in envs}
-    if "冒烟测试环境" not in by_name:
-        _, row = call(
-            "POST", f"/api/tenants/{tenant_id}/environments",
-            {
-                "name": "冒烟测试环境", "kind": "test",
-                "baseUrl": "http://localhost:9005/api/health", "ip": "127.0.0.1",
-                "username": "deploy", "password": "smoke-pass-123",
-            },
-            token=admin_token,
-        )
-        by_name[row["name"]] = row
-    if "冒烟生产环境" not in by_name:
-        call(
-            "POST", f"/api/tenants/{tenant_id}/environments",
-            {
-                "name": "冒烟生产环境", "kind": "production",
-                "baseUrl": "https://smoke.transonce.local", "ip": "10.0.0.10",
-                "username": "deploy", "password": "smoke-prod-123",
-            },
-            token=admin_token,
-        )
     _, monitors = call("GET", f"/api/tenants/{tenant_id}/monitors", token=admin_token)
-    if not monitors:
+    if not monitors and by_name:
         call(
             "POST", f"/api/tenants/{tenant_id}/monitors",
-            {"environmentId": by_name["冒烟测试环境"]["id"], "name": "冒烟健康检查"},
+            {"environmentId": next(iter(by_name.values()))["id"], "name": "冒烟健康检查"},
+            token=admin_token,
+        )
+    elif not monitors:
+        # 无环境可绑：建独立 URL 探针（environment_id 留空）。
+        call(
+            "POST", f"/api/tenants/{tenant_id}/monitors",
+            {"name": "冒烟健康检查", "url": f"{API}/api/health"},
             token=admin_token,
         )
     _, conns = call("GET", f"/api/tenants/{tenant_id}/gitlab/connections", token=admin_token)
@@ -1176,10 +1169,28 @@ def ensure_alert_viewer(tenant_id: str, admin_token: str) -> str:
 
 def section_alert_notifications(tenant_id: str, admin: dict, product_token: str, dev_token: str) -> None:
     """Alert channels (钉钉 / 企业微信 / 飞书), the delivery log, manual issues
-    and the monitor → group push. Fixtures are created once and reused."""
+    and the monitor → group push. Fixtures are created once and reused.
+
+    环境不再永久 seed：节首建 throwaway 环境把 127.0.0.1 登记进
+    net_guard 白名单（假机器人/本机 health 都是 loopback，租户环境列表
+    没有它会被 SSRF 闸门拦掉），节尾删——环境列表不残留冒烟夹具。"""
     print("\n[alert channels & notifications]")
     admin_token = admin["token"]
     base = f"/api/tenants/{tenant_id}"
+
+    # --- throwaway 环境：登记 127.0.0.1（net_guard 白名单），节尾删除 ---
+    loopback_env_name = "冒烟回环白名单"
+    _, envs_existing = call("GET", f"{base}/environments", token=admin_token, expect=None)
+    loopback_env = next(
+        (e for e in (envs_existing or []) if e.get("name") == loopback_env_name), None,
+    )
+    if loopback_env is None:
+        _, loopback_env = call(
+            "POST", f"{base}/environments",
+            {"name": loopback_env_name, "kind": "dev", "ip": "127.0.0.1",
+             "baseUrl": "http://127.0.0.1", "username": "smoke", "password": "smoke-loopback"},
+            token=admin_token, expect=None,
+        )
 
     _, catalog = call("GET", "/api/permissions", token=admin_token, expect=None)
     items = catalog.get("items") if isinstance(catalog, dict) else (catalog or [])
@@ -1358,8 +1369,10 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
     _, members = call("GET", f"{base}/members", token=admin_token)
     notified = {m["userId"]: m["name"] for m in members if m.get("email") in (PRODUCT_EMAIL, DEV_EMAIL)}
     check("two fixture members to notify exist", len(notified) == 2, str(sorted(notified)))
+    # 环境不再由冒烟 seed：取租户里任意环境（用户自建）；没有则 test_env=None，
+    # 带 environmentId 的分支整体跳过（issue_body 不带环境字段照样过校验）。
     _, envs = call("GET", f"{base}/environments", token=admin_token)
-    test_env = next((e for e in envs if e["name"] == "冒烟测试环境"), envs[0])
+    test_env = envs[0] if envs else None
     ding_id, wecom_id, feishu_id = ((c or {}).get("id") for c in (ding, wecom, feishu))
 
     def paths_since() -> list[str]:
@@ -1383,15 +1396,18 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
 
     issue_body = {
         "title": ISSUE_TITLE, "severity": "warning", "detail": "冒烟：支付回调偶发超时，需要排查。",
-        "notifiedUserIds": list(notified), "environmentId": test_env["id"],
+        "notifiedUserIds": list(notified),
+        **({"environmentId": test_env["id"]} if test_env else {}),
     }
     check("manual issue rejects a user who is not an active member",
           post_issue({**issue_body, "notifiedUserIds": [str(uuid.uuid4())]}) == 400)
     check("manual issue rejects a blank title", post_issue({**issue_body, "title": "   "}) == 400)
     check("manual issue rejects an unknown severity",
           post_issue({**issue_body, "severity": "blocker"}) == 400)
-    check("manual issue rejects an environment of another tenant",
-          post_issue({**issue_body, "environmentId": str(uuid.uuid4())}) == 404)
+    if test_env:
+        # 环境分支校验只在租户里有环境时才可测（环境不再由冒烟 seed）。
+        check("manual issue rejects an environment of another tenant",
+              post_issue({**issue_body, "environmentId": str(uuid.uuid4())}) == 404)
     check("member without alerts cannot enter issues", post_issue(issue_body, product_token) == 403)
     check("alerts-only member may enter issues (stopped by validation, not permission)",
           post_issue({**issue_body, "title": ""}, alert_token) == 400)
@@ -1416,10 +1432,13 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
           bool(row) and row.get("createdByName") == admin["user"]["name"]
           and {u.get("id"): u.get("name") for u in row.get("notifiedUsers") or []} == notified,
           str(row)[:200])
-    check("manual issue carries its environment and no monitor",
-          bool(row) and row.get("environmentId") == test_env["id"]
-          and row.get("environmentName") == test_env["name"] and not row.get("monitorId"),
-          str(row)[:160])
+    if test_env and row.get("environmentId"):
+        check("manual issue carries its environment and no monitor",
+              row.get("environmentId") == test_env["id"]
+              and row.get("environmentName") == test_env["name"] and not row.get("monitorId"),
+              str(row)[:160])
+    else:
+        check("manual issue carries no monitor", not row.get("monitorId"), str(row)[:160])
     history = row.get("deliveries") or []
     check("alert list carries the alert's delivery history",
           bool(history) and all(d.get("alertId") == issue_id for d in history), str(history)[:160])
@@ -1484,7 +1503,8 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
     if probe is None:
         _, probe = call(
             "POST", f"{base}/monitors",
-            {"name": PROBE_NAME, "url": "http://127.0.0.1:9/health", "environmentId": test_env["id"]},
+            {"name": PROBE_NAME, "url": "http://127.0.0.1:9/health",
+             **({"environmentId": test_env["id"]} if test_env else {})},
             token=admin_token, expect=None,
         )
     probe_id = probe.get("id") if isinstance(probe, dict) else None
@@ -1500,11 +1520,16 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
     open_probe = [a for a in alerts_listed() if a.get("monitorId") == probe_id and a.get("status") == "open"]
     check("a failed check creates exactly one new alert", len(open_probe) == 1, str(len(open_probe)))
     alert = open_probe[0] if open_probe else {}
-    check("monitor alert reports source monitor and the monitor's environment",
-          alert.get("source") == "monitor" and alert.get("monitorName") == PROBE_NAME
-          and alert.get("environmentId") == test_env["id"]
-          and alert.get("environmentName") == test_env["name"]
-          and alert.get("createdByName") is None, str(alert)[:200])
+    if test_env and alert.get("environmentId"):
+        check("monitor alert reports source monitor and the monitor's environment",
+              alert.get("source") == "monitor" and alert.get("monitorName") == PROBE_NAME
+              and alert.get("environmentId") == test_env["id"]
+              and alert.get("environmentName") == test_env["name"]
+              and alert.get("createdByName") is None, str(alert)[:200])
+    else:
+        check("monitor alert reports source monitor",
+              alert.get("source") == "monitor" and alert.get("monitorName") == PROBE_NAME
+              and alert.get("createdByName") is None, str(alert)[:200])
     check("a new monitor alert is pushed once to every channel subscribed to monitor alerts",
           paths_since() == ["dingtalk", "feishu", "wecom"], str(paths_since()))
     check("the monitor alert lists its deliveries",
@@ -1549,6 +1574,10 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
           bool(linked_id) and any(a.get("id") == linked_id and a.get("status") == "open" for a in alerts_listed()))
     call("PATCH", f"{base}/alerts/{linked_id}", {"status": "resolved"}, token=admin_token, expect=None)
     call("PATCH", f"{base}/monitors/{probe_id}", {"url": "http://127.0.0.1:9/health"}, token=admin_token, expect=None)
+
+    # --- 清理 throwaway 回环环境：环境列表不残留冒烟夹具 ---
+    if isinstance(loopback_env, dict) and loopback_env.get("id"):
+        call("DELETE", f"{base}/environments/{loopback_env['id']}", token=admin_token, expect=None)
 
     # --- 环境的操作系统 ---
     throwaway_name = "冒烟系统类型校验"
@@ -1713,36 +1742,44 @@ def main() -> int:
 
     print("\n[environments & secrets]")
     _, envs = call("GET", f"/api/tenants/{tenant_id}/environments", token=admin["token"])
-    check("environments listed", len(envs) > 0)
-    leaked = [e for e in envs if e.get("password")]
-    check("environment list never returns plaintext password", not leaked)
-    masked = [e for e in envs if e.get("passwordMasked")]
-    check("environment passwords are masked", len(masked) > 0)
-    revealable = next((e for e in envs if e.get("hasPassword")), None)
-    if revealable:
-        _, reveal = call(
-            "POST", f"/api/tenants/{tenant_id}/environments/{revealable['id']}/reveal",
-            {}, token=admin["token"],
-        )
-        check("admin can reveal secret", bool(reveal.get("password")))
-        status, _ = call(
-            "POST", f"/api/tenants/{tenant_id}/environments/{revealable['id']}/reveal",
-            {}, token=product["token"], expect=None,
-        )
-        check("product cannot reveal secret", status == 403, f"status {status}")
+    # 环境不再由冒烟 seed：租户里没有环境时这两节整体 SKIP（掩码/密钥
+    # 行为在用户自建的任何环境上验证，比如本地工作台 SSH 用的那台）。
+    if not envs:
+        print("  · 租户内无环境 — environments & secrets / production gate SKIP")
+    else:
+        check("environments listed", len(envs) > 0)
+        leaked = [e for e in envs if e.get("password")]
+        check("environment list never returns plaintext password", not leaked)
+        masked = [e for e in envs if e.get("passwordMasked")]
+        check("environment passwords are masked", len(masked) > 0)
+        revealable = next((e for e in envs if e.get("hasPassword")), None)
+        if revealable:
+            _, reveal = call(
+                "POST", f"/api/tenants/{tenant_id}/environments/{revealable['id']}/reveal",
+                {}, token=admin["token"],
+            )
+            check("admin can reveal secret", bool(reveal.get("password")))
+            status, _ = call(
+                "POST", f"/api/tenants/{tenant_id}/environments/{revealable['id']}/reveal",
+                {}, token=product["token"], expect=None,
+            )
+            check("product cannot reveal secret", status == 403, f"status {status}")
 
     print("\n[production deploy gate]")
     _, artifacts = call("GET", f"/api/tenants/{tenant_id}/artifacts", token=admin["token"])
     _, prod_envs = call("GET", f"/api/tenants/{tenant_id}/environments", token=admin["token"])
     production = next((e for e in prod_envs if e.get("kind") == "production"), None)
-    check("production environment exists", production is not None)
-    if artifacts and production:
-        status, _ = call(
-            "POST", f"/api/tenants/{tenant_id}/artifacts/{artifacts[0]['id']}/release",
-            {"environmentId": production["id"], "notes": "smoke test gate"},
-            token=product["token"], expect=None,
-        )
-        check("product cannot deploy to production", status == 403, f"status {status}")
+    if production is None:
+        print("  · 租户内无生产环境 — production gate SKIP（环境是用户资产，冒烟不再 seed）")
+    else:
+        check("production environment exists", production is not None)
+        if artifacts and production:
+            status, _ = call(
+                "POST", f"/api/tenants/{tenant_id}/artifacts/{artifacts[0]['id']}/release",
+                {"environmentId": production["id"], "notes": "smoke test gate"},
+                token=product["token"], expect=None,
+            )
+            check("product cannot deploy to production", status == 403, f"status {status}")
 
     section_artifact_storage(tenant_id, admin, product_token)
     section_jenkins_ci(tenant_id, admin, product_token)
