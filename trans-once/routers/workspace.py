@@ -958,10 +958,43 @@ def ssh_sessions_list(
     tenant_id: str,
     user: dict = Depends(get_current_user),
 ):
-    """当前用户的 SSH 会话列表（tab 栏恢复用——重开页面能接回活连接）。"""
+    """当前用户的 SSH 会话列表（tab 栏恢复用——重开页面能接回活连接）。
+
+    items 的 hostId 来源可能是 ssh_hosts 档案（自建主机）或 environments
+    环境（env- 前缀），前端按 kind=ssh 一视同仁。"""
     load_tenant_context(user, tenant_id)
     items = [s.info() for s in workspace_ssh.sessions_of(tenant_id, str(user["id"]))]
     return {"items": items, "maxSessions": workspace_terminal.max_sessions()}
+
+
+def _env_ssh_spec_from_row(row: dict) -> workspace_ssh.SshHostSpec:
+    """环境行 → SSH 连接参数（hostname=ip，端口取 config.sshPort 或 22）。
+
+    环境配置面向部署/监控，SSH 只是复用其 ip/username/password；端口与
+    host key 指纹放在 config jsonb（不新增列，不动 environments 表结构）。"""
+    config = row.get("config") or {}
+    try:
+        port = int(config.get("sshPort") or 22)
+    except (TypeError, ValueError):
+        port = 22
+    return workspace_ssh.SshHostSpec(
+        host_id=f"env-{row['id']}",
+        name=row["name"],
+        hostname=(row.get("ip") or "").strip(),
+        port=port,
+        username=(row.get("username") or "").strip(),
+        password=decrypt_secret(row.get("password_enc")),
+    )
+
+
+def _pin_env_fingerprint(tenant_id: str, env_id: str, fingerprint: str) -> None:
+    """把 host key 指纹写进 environments.config.sshFingerprint（幂等）。"""
+    from db import execute as _execute
+
+    _execute(
+        "UPDATE environments SET config = config || '{\"sshFingerprint\": %s}'::jsonb WHERE id=%s AND tenant_id=%s",
+        (fingerprint, env_id, tenant_id),
+    )
 
 
 @router.post("/workspace/ssh/sessions")
@@ -970,29 +1003,63 @@ async def ssh_session_open(
     body: dict = Body(...),
     user: dict = Depends(get_current_user),
 ):
-    """连接 SSH 主机开交互 shell（paramiko channel），返回首屏快照 + 会话信息。
+    """连接主机开交互 shell（paramiko channel），返回首屏快照 + 会话信息。
 
-    拨号在线程池跑（CONNECT_TIMEOUT 内失败即 400，不挂死路由）；host key
-    校验按档案里 pin 的指纹执行（未 pin = 拒绝，先在主机列表完成信任）。"""
+    hostId 两种来源：
+    - ssh_hosts 档案 id（自建主机：凭证与指纹都在档案里，未 pin 先去
+      主机列表「测试连接」）；
+    - env-<environments.id>（环境配置直连：hostname=ip、username/password
+      用环境字段，host key 首连自动 pin 到 config.sshFingerprint——环境是
+      管理员维护的受信资产，TOFU 语义一致；指纹已存则强制比对）。
+
+    拨号在线程池跑（CONNECT_TIMEOUT 内失败即 400，不挂死路由）。"""
     ctx = load_tenant_context(user, tenant_id)
     host_id = (body.get("hostId") or "").strip()
     if not host_id:
         raise HTTPException(400, "hostId 为必填")
-    row = _ssh_host_or_404(tenant_id, host_id)
-    spec = _ssh_spec_from_row(row)
-    if not spec.password and not spec.private_key:
-        raise HTTPException(400, "该主机未存凭证，请先编辑补上密码或私钥")
-    if not row.get("host_key_fingerprint"):
-        raise HTTPException(400, "该主机尚未信任 host key：请先在主机列表「测试连接」")
+    fingerprint: str | None = None
+    if host_id.startswith("env-"):
+        env_id = host_id[len("env-"):]
+        row = fetch_one("SELECT * FROM environments WHERE id=%s AND tenant_id=%s", (env_id, tenant_id))
+        if not row:
+            raise HTTPException(404, "环境不存在")
+        spec = _env_ssh_spec_from_row(row)
+        if not spec.hostname:
+            raise HTTPException(400, "该环境未配置 IP，无法 SSH 登录")
+        if not spec.username:
+            raise HTTPException(400, "该环境未配置登录用户名，请先在「环境配置」补上")
+        try:
+            workspace_ssh.validate_host_spec(spec.hostname, spec.port, spec.username)
+        except ValueError as exc:
+            raise _bad_request(exc)
+        if not spec.password:
+            raise HTTPException(400, "该环境未配置密码，请先在「环境配置」补上")
+        fingerprint = (row.get("config") or {}).get("sshFingerprint")
+    else:
+        row = _ssh_host_or_404(tenant_id, host_id)
+        spec = _ssh_spec_from_row(row)
+        if not spec.password and not spec.private_key:
+            raise HTTPException(400, "该主机未存凭证，请先编辑补上密码或私钥")
+        if not row.get("host_key_fingerprint"):
+            raise HTTPException(400, "该主机尚未信任 host key：请先在主机列表「测试连接」")
+        fingerprint = row.get("host_key_fingerprint")
     try:
         cols = max(2, min(int(body.get("cols") or 120), 500))
         rows = max(1, min(int(body.get("rows") or 30), 200))
     except (TypeError, ValueError):
         raise HTTPException(400, "cols/rows 必须是整数")
-    fingerprint = row.get("host_key_fingerprint")
+    is_env = host_id.startswith("env-")
     loop = asyncio.get_running_loop()
 
     def _connect():
+        # 环境未 pin 指纹：首连先 probe 拿指纹（TOFU），再按该指纹建会话。
+        if is_env and fingerprint is None:
+            probed = workspace_ssh.probe_host(spec)
+            _pin_env_fingerprint(tenant_id, host_id[len("env-"):], probed["fingerprint"])
+            return workspace_ssh.open_session(
+                tenant_id, str(ctx.user["id"]), spec, cols, rows,
+                host_key_fingerprint=probed["fingerprint"],
+            )
         return workspace_ssh.open_session(
             tenant_id, str(ctx.user["id"]), spec, cols, rows,
             host_key_fingerprint=fingerprint,

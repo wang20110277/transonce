@@ -33,13 +33,14 @@ export function LocalWorkbench({
   const tid = tenant?.tenant.id ?? null;
   const session = useChatSession(tid);
   const { conversations, activeId, agent, newConversation, openConversation, refreshConversations, removeConversation, workdir, setWorkdir } = session;
-  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal" | "ssh">("editor");
+  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal">("editor");
   // diff 页签目标：单提交文件 diff 或 两提交间比较（Git 面板触发）。
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   // 文件树「历史」按钮 → GitPanel 打开文件提交历史（一次性请求）。
   const [fileHistoryRequest, setFileHistoryRequest] = useState<string | null>(null);
-  // 右栏侧边面板：files = 文件管理器；git = 源代码管理（仿 VSCode 活动栏）。
-  const [sidePanel, setSidePanel] = useState<"files" | "git">("files");
+  // 右栏侧边面板：files = 文件管理器；git = 源代码管理；ssh = 远程主机
+  // （环境配置来源，点击即登录）——仿 VSCode 活动栏三面板。
+  const [sidePanel, setSidePanel] = useState<"files" | "git" | "ssh">("files");
   const [activePath, setActivePath] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   // 聊天「启动并预览」激活运行模式的信号量（每次 +1 触发 Preview 拉取状态）。
@@ -491,20 +492,13 @@ export function LocalWorkbench({
             >
               <SquareTerminal className="w-3.5 h-3.5" /> 终端
             </button>
-            <button
-              onClick={() => setTab("ssh")}
-              title="SSH 远程终端（连接租户内登记的远程主机）"
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "ssh" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            >
-              <Server className="w-3.5 h-3.5" /> SSH
-            </button>
           </div>
           <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠工作台（对话区占满窗口）" onClick={collapseStudio}>
             <PanelLeftClose className="w-4 h-4 rotate-180" />
           </Button>
         </div>
         <div className="flex-1 min-h-0 flex">
-          {/* 侧边栏（仿 VSCode）：窄活动条切换 文件 / Git 两个面板（可向左折叠） */}
+          {/* 侧边栏（仿 VSCode）：窄活动条切换 文件 / Git / SSH 三个面板（可向左折叠） */}
           {filesPanelCollapsed ? (
             <div className="w-12 shrink-0 border-r flex flex-col items-center py-2 gap-2">
               <Button variant="ghost" size="icon" className="h-8 w-8" title="展开文件面板" onClick={expandFilesPanel}>
@@ -528,6 +522,15 @@ export function LocalWorkbench({
               >
                 <GitBranch className="w-4 h-4" />
               </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className={`h-8 w-8 ${sidePanel === "ssh" ? "text-foreground" : "text-muted-foreground"}`}
+                title="SSH 远程主机（环境配置，点击登录）"
+                onClick={() => { setSidePanel("ssh"); expandFilesPanel(); }}
+              >
+                <Server className="w-4 h-4" />
+              </Button>
               <div className="flex-1" />
             </div>
           ) : (
@@ -546,6 +549,13 @@ export function LocalWorkbench({
                 className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-[11px] transition-colors ${sidePanel === "git" ? "text-foreground border-b-2 border-primary font-medium" : "text-muted-foreground hover:text-foreground"}`}
               >
                 <GitBranch className="w-3.5 h-3.5" /> Git
+              </button>
+              <button
+                onClick={() => setSidePanel("ssh")}
+                title="SSH 远程主机（环境配置，点击登录）"
+                className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-[11px] transition-colors ${sidePanel === "ssh" ? "text-foreground border-b-2 border-primary font-medium" : "text-muted-foreground hover:text-foreground"}`}
+              >
+                <Server className="w-3.5 h-3.5" /> SSH
               </button>
               <button
                 onClick={collapseFilesPanel}
@@ -578,6 +588,8 @@ export function LocalWorkbench({
                   }}
                   root={workdir}
                 />
+              ) : sidePanel === "ssh" ? (
+                <SshPanel tid={tid ?? ""} visible />
               ) : (
                 <GitPanel
                   tid={tid ?? ""}
@@ -614,9 +626,6 @@ export function LocalWorkbench({
               shell 照活；切回 attach 快照回放）。多会话标签由 TerminalPanel
               内部管理——同一用户可并列多个活 shell，各自独立切/关。 */}
           <TerminalPanel hidden={tab !== "terminal"} tid={tid ?? ""} root={workdir || ""} visible={tab === "terminal"} />
-          {/* SSH 远程区同构：主机列表 + 远程会话多开；visible 由 tab 控制
-              （隐藏时连接照活、轮询停）。 */}
-          <SshPanel hidden={tab !== "ssh"} tid={tid ?? ""} visible={tab === "ssh"} />
           <Preview hidden={tab !== "preview"} tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
         </div>
       </section>

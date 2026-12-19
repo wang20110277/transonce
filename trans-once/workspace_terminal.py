@@ -203,7 +203,16 @@ class TerminalSession:
             merged.setdefault("TERM", "xterm-256color")
             merged.setdefault("COLORTERM", "truecolor")
             shell = merged.get("SHELL") or _default_shell()
-            argv = [shell, "-l"] if shell.endswith(("/zsh", "/bash")) else [shell]
+            # -l 走 login shell（用户 PATH/conda 等可用）；zsh 追加 +o promptsp：
+            # 关掉 PROMPT_SP 的「提示符前反白 %」标记。那本是 zsh 给真实终端
+            # 「上一条命令无换行结尾」的补救标记，在快照回放/帧协议里没有意义
+            # （xterm 首屏永远干净），还会被用户当成多出来的字符。
+            if shell.endswith("/zsh"):
+                argv = [shell, "-l", "+o", "promptsp"]
+            elif shell.endswith("/bash"):
+                argv = [shell, "-l"]
+            else:
+                argv = [shell]
             try:
                 os.execve(shell, argv, merged)
             except OSError:
