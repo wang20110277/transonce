@@ -16,6 +16,7 @@ from psycopg2.extras import Json
 import db
 import gitlab_client
 import jenkins_client
+import prometheus_config
 import serializers
 import storage
 import storage_config
@@ -83,15 +84,37 @@ def list_integrations(tenant_id: str, user: dict = Depends(get_current_user)):
             "activeEndpoint": row.get("activeEndpoint"),
             "configured": bool(row.get("activeEndpoint")),
         }
+    # Prometheus 端点：同样平台级超管可见；普通成员只看到是否已配置。
+    prometheus_payload = None
+    if user.get("is_super_admin"):
+        prow = prometheus_config._row()
+        p_endpoints = []
+        for e in prow.get("endpoints") or []:
+            p_endpoints.append({
+                "id": str(e.get("id")),
+                "name": e.get("name") or "",
+                "baseUrl": e.get("baseUrl") or "",
+                "username": e.get("username") or "",
+                "hasPassword": bool(e.get("passwordEnc")),
+                "passwordMasked": mask_secret(decrypt_secret(e.get("passwordEnc"))),
+                "insecureTls": bool(e.get("insecureTls")),
+            })
+        prometheus_payload = {
+            "endpoints": p_endpoints,
+            "activeEndpoint": prow.get("activeEndpoint"),
+            "configured": bool(prow.get("activeEndpoint")),
+        }
     return {
         "gitlab": [serializers.gitlab_connection(r) for r in gitlab],
         "jenkins": [serializers.jenkins_connection(r) for r in jenkins],
         "storage": endpoints_payload,
+        "prometheus": prometheus_payload,
         "executionMode": EXECUTION_MODE,
         "canManage": {
             "gitlab": ctx.has("repo.manage"),
             "jenkins": ctx.has("ci.manage"),
             "storage": ctx.is_super_admin,
+            "prometheus": ctx.is_super_admin,
         },
     }
 

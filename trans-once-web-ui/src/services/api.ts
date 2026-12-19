@@ -7,6 +7,7 @@ import type {
   WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus,
   JenkinsConnection, JenkinsJob, IntegrationsSummary, StorageEndpointView,
   TerminalSessionInfo, TerminalFrame, SshHost, SshHostInput,
+  PrometheusEndpointView, PromSample, PromSeries, PromTarget, PromSyncResult,
 } from "../types";
 
 const BASE = "/api";
@@ -552,6 +553,32 @@ export const api = {
       post<StorageEndpointView & { reachable: boolean }>(`${T(tid)}/integrations/storage/endpoints/${eid}/activate`, {}),
     testStorage: (tid: string, body: { endpoint: string; accessKey: string; secretKey: string; bucket: string; useTls?: boolean }) =>
       post<{ ok: boolean; bucketExists: boolean; bucket: string }>(`${T(tid)}/integrations/storage/test`, body),
+
+    // Prometheus 端点（平台级，超管；同 MinIO 口径）。
+    createPrometheus: (tid: string, body: { name: string; baseUrl: string; username?: string; password?: string; insecureTls?: boolean }) =>
+      post<PrometheusEndpointView>(`${T(tid)}/integrations/prometheus/endpoints`, body),
+    updatePrometheus: (tid: string, eid: string, body: Partial<{ name: string; baseUrl: string; username: string; password: string; insecureTls: boolean }>) =>
+      put<PrometheusEndpointView>(`${T(tid)}/integrations/prometheus/endpoints/${eid}`, body),
+    removePrometheus: (tid: string, eid: string) => del<{ ok: true }>(`${T(tid)}/integrations/prometheus/endpoints/${eid}`),
+    activatePrometheus: (tid: string, eid: string) =>
+      post<PrometheusEndpointView & { reachable: boolean }>(`${T(tid)}/integrations/prometheus/endpoints/${eid}/activate`, {}),
+    testPrometheus: (tid: string, body: { baseUrl: string; username?: string; password?: string; insecureTls?: boolean; endpointId?: string }) =>
+      post<{ version: string; reachable: boolean }>(`${T(tid)}/integrations/prometheus/test`, body),
+  },
+
+  // Prometheus 查询代理（monitoring 权限；走集成页激活端点）。
+  prometheus: {
+    query: (tid: string, query: string) =>
+      get<{ query: string; result: PromSample[] }>(`${T(tid)}/monitors/prometheus/query?query=${encodeURIComponent(query)}`),
+    queryRange: (tid: string, query: string, start: number, end: number, step = "60s") =>
+      get<{ query: string; start: number; end: number; step: string; result: PromSeries[] }>(
+        `${T(tid)}/monitors/prometheus/query-range?query=${encodeURIComponent(query)}&start=${start}&end=${end}&step=${encodeURIComponent(step)}`),
+    metrics: (tid: string, q = "", limit = 50) =>
+      get<{ items: { name: string }[] }>(`${T(tid)}/monitors/prometheus/metrics?q=${encodeURIComponent(q)}&limit=${limit}`),
+    targets: (tid: string) =>
+      get<{ items: PromTarget[] }>(`${T(tid)}/monitors/prometheus/targets`),
+    syncAlerts: (tid: string) =>
+      post<PromSyncResult>(`${T(tid)}/monitors/prometheus/sync`, {}),
   },
 
   chat: {

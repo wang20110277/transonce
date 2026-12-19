@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   Bell, BellRing, CheckCircle2, ShieldAlert, Loader2, RefreshCw, Clock,
-  MonitorCheck, Bot, Plus, Send, Server, User, UserPlus, XCircle,
+  MonitorCheck, Bot, Plus, Send, Server, User, UserPlus, XCircle, Gauge,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -168,6 +168,7 @@ export function Alerts() {
           <option value="all">全部来源</option>
           <option value="monitor">监控告警</option>
           <option value="manual">手工录入</option>
+          <option value="prometheus">Prometheus</option>
         </Select>
         <label className="flex items-center gap-1.5 text-sm text-muted-foreground">
           <input id="alerts-mine" type="checkbox" checked={mine} onChange={(e) => setMine(e.target.checked)} /> 只看通知了我的
@@ -198,12 +199,14 @@ export function Alerts() {
                       {a.title}
                       <Pill tone={a.severity === "critical" ? "rose" : a.severity === "warning" ? "amber" : "blue"}>{statusLabel[a.severity] ?? a.severity}</Pill>
                       <StatusPill status={a.status} />
-                      <Pill tone={a.source === "manual" ? "violet" : "gray"}>{a.source === "manual" ? "手工录入" : "监控告警"}</Pill>
+                      <Pill tone={a.source === "manual" ? "violet" : a.source === "prometheus" ? "rose" : "gray"}>{a.source === "manual" ? "手工录入" : a.source === "prometheus" ? "Prometheus" : "监控告警"}</Pill>
                     </p>
                     <p className="text-xs text-muted-foreground mt-1 whitespace-pre-wrap">{a.detail || "无详细说明"}</p>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-2 text-[11px] text-muted-foreground">
                       {a.source === "manual" ? (
                         <span className="flex items-center gap-1"><User className="w-3 h-3" />{a.createdByName ?? "成员"} 录入</span>
+                      ) : a.source === "prometheus" ? (
+                        <span className="flex items-center gap-1"><Gauge className="w-3 h-3" />Prometheus 同步</span>
                       ) : (
                         <span className="flex items-center gap-1"><MonitorCheck className="w-3 h-3" />{a.monitorName ?? "未知监控"}</span>
                       )}

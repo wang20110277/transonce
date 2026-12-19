@@ -17,7 +17,10 @@ import agents
 import db
 import storage
 from config import CORS_ORIGINS, SEED_ADMIN
-from routers import agent_runtime, agentchat, auth, ci, coderepos, devops, integrations, pipeline, projects, tenants, workspace
+from routers import (
+    agent_runtime, agentchat, auth, ci, coderepos, devops, integrations,
+    pipeline, projects, prometheus, tenants, workspace,
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("transonce")
@@ -70,6 +73,8 @@ app.include_router(tenants.router)
 app.include_router(projects.router)
 app.include_router(pipeline.router)
 app.include_router(devops.router)
+# Prometheus 查询代理与告警同步挂在 devops 的 /api/tenants/{tid} 前缀下。
+app.include_router(prometheus.router)
 app.include_router(coderepos.router)
 app.include_router(ci.router)
 app.include_router(integrations.router)

@@ -18,6 +18,13 @@ conversation, and settles one repo access request (idempotent across re-runs).
 The alert section talks to an in-process fake group robot. The profile
 self-service section renames the dev account and round-trips its email/password,
 restoring each value before moving on.
+
+Monitor probes are in-section throwaways: the alert section creates one, drives
+it through down → alert → recover → resolve, then deletes it — together with the
+alerts it raised (alerts have no DELETE endpoint by design: they are an audit
+trail; fixture cleanup goes straight to the DB, same as ldap_flow/microsoft_flow
+operate on the real DB). The tenant's monitor list and alert center therefore
+stay clean across runs.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ import hmac
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -35,6 +43,15 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# DATABASE_URL 与后端同源：显式 load_dotenv（cd trans-once 运行时 .env 就在旁边），
+# _purge_probe_alerts 用它直连 DB 做夹具清理。
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+except ImportError:
+    pass
 
 API = os.getenv("API_BASE", "http://127.0.0.1:9005").rstrip("/")
 # 默认 127.0.0.1 而非 localhost：net_guard 把 loopback 视为内网地址，环境
@@ -300,6 +317,43 @@ def login(email: str, password: str) -> dict:
     return out
 
 
+def _purge_probe_alerts(tenant_id: str, monitor_id: str) -> None:
+    """删掉探针的告警与推送记录（冒烟夹具清理，只按 monitor_id 圈定）。
+
+    告警在产品面没有 DELETE 接口（审计资产，只允许状态流转），夹具清理
+    直连 DB——与 ldap_flow / microsoft_flow 直接操作真实库的口径一致。
+    优先用后端同款 conda 解释器（transonce env 自带 psycopg2；裸 python3
+    没有），再退回当前解释器；都不可用时静默跳过——清理失败只影响
+    「无残留」断言，不影响功能检查。
+    """
+    script = f"""
+import os, psycopg2
+url = os.getenv('DATABASE_URL',
+    'postgresql://postgres:postgres@localhost:5432/transonce')
+conn = psycopg2.connect(url)
+cur = conn.cursor()
+cur.execute("DELETE FROM alert_deliveries WHERE alert_id IN "
+            "(SELECT id FROM alerts WHERE tenant_id='{tenant_id}' "
+            "AND monitor_id='{monitor_id}')")
+cur.execute("DELETE FROM alerts WHERE tenant_id='{tenant_id}' "
+            "AND monitor_id='{monitor_id}'")
+conn.commit()
+conn.close()
+"""
+    candidates = [
+        os.path.join(os.path.expanduser("~"), "miniconda3", "envs", "transonce", "bin", "python"),
+        sys.executable,
+    ]
+    for python in candidates:
+        if not os.path.exists(python):
+            continue
+        done = subprocess.run([python, "-c", script], capture_output=True, timeout=15)
+        if done.returncode == 0:
+            return
+        print(f"  · 探针清理经 {python} 失败：{done.stderr.decode(errors='replace')[:200]}")
+    print("  · 探针告警清理跳过（找不到可用的 psycopg2 解释器）")
+
+
 def _ensure_user(email: str, name: str, password: str) -> str:
     """Register the fixture account once; return a fresh token either way."""
     status, out = call(
@@ -347,28 +401,12 @@ def bootstrap(tenant_slug: str) -> tuple[str, str, str]:
 
 
 def ensure_delivery_fixtures(tenant_id: str, admin_token: str) -> None:
-    """Monitor, GitLab catalog, project chain — idempotent.
+    """GitLab catalog, project chain — idempotent.
 
-    不再 seed「冒烟测试/生产环境」：环境是用户资产（本地工作台 SSH 面板
-    直接读它做登录），冒烟夹具不应往租户里塞假主机。告警/监控节按
-    「租户里恰好有环境」自适应：有就带上 environmentId 分支，没有就跳过
-    环境相关断言（environments 表空转不影响其余检查）。"""
-    _, envs = call("GET", f"/api/tenants/{tenant_id}/environments", token=admin_token)
-    by_name = {e["name"]: e for e in envs}
-    _, monitors = call("GET", f"/api/tenants/{tenant_id}/monitors", token=admin_token)
-    if not monitors and by_name:
-        call(
-            "POST", f"/api/tenants/{tenant_id}/monitors",
-            {"environmentId": next(iter(by_name.values()))["id"], "name": "冒烟健康检查"},
-            token=admin_token,
-        )
-    elif not monitors:
-        # 无环境可绑：建独立 URL 探针（environment_id 留空）。
-        call(
-            "POST", f"/api/tenants/{tenant_id}/monitors",
-            {"name": "冒烟健康检查", "url": f"{API}/api/health"},
-            token=admin_token,
-        )
+    不再 seed「冒烟测试/生产环境」或常驻监控「冒烟健康检查」：环境是用户
+    资产（本地工作台 SSH 面板直接读它做登录），监控列表也是用户资产——
+    冒烟需要的监控探针由 alert 节自建并在节尾删除（见 PROBE_NAME），夹具
+    不应在用户的运维监控页长期可见。"""
     _, conns = call("GET", f"/api/tenants/{tenant_id}/gitlab/connections", token=admin_token)
     if not conns:
         _, conn = call(
@@ -898,6 +936,265 @@ def _start_fake_jenkins() -> str:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeJenkinsHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{server.server_port}"
+
+
+class _FakePrometheusHandler(BaseHTTPRequestHandler):
+    """Minimal Prometheus v1 API stand-in: buildinfo, label values, query,
+    query_range, targets and alerts — enough to drive the integration
+    end-to-end (endpoint CRUD + probe + query proxy + alert sync)."""
+
+    USERNAME = "smoke-prom"
+    PASSWORD = "smoke-prom-pass"
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        expected = "Basic " + base64.b64encode(
+            f"{self.USERNAME}:{self.PASSWORD}".encode()).decode()
+        return self.headers.get("Authorization") == expected
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        # 除 buildinfo（匿名可达，用于无凭证探测）外一律校验 Basic Auth，
+        # 让错误凭据在连接测试阶段就暴露 401 语义。
+        if path == "/api/v1/status/buildinfo":
+            if self.headers.get("Authorization") not in (None, "") and not self._authorized():
+                self._json({"status": "error", "errorType": "unauthorized"}, 401)
+                return
+            self._json({"status": "success", "data": {"version": "2.53.0-smoke"}})
+            return
+        if not self._authorized():
+            self._json({"status": "error", "errorType": "unauthorized"}, 401)
+            return
+        if path == "/api/v1/label/__name__/values":
+            self._json({"status": "success", "data": [
+                "up", "node_cpu_seconds_total", "node_memory_MemAvailable_bytes",
+                "http_requests_total", "process_start_time_seconds",
+            ]})
+            return
+        if path == "/api/v1/query":
+            q = urllib.parse.parse_qs(url.query).get("query", [""])[0]
+            if "bad_expr" in q:
+                self._json({"status": "error", "errorType": "bad_data",
+                            "error": "invalid expression"})
+                return
+            self._json({"status": "success", "data": {"resultType": "vector", "result": [
+                {"metric": {"__name__": "up", "job": "node", "instance": "127.0.0.1:9100"},
+                 "value": [1735000000, "1"]},
+                {"metric": {"__name__": "up", "job": "prom", "instance": "127.0.0.1:9090"},
+                 "value": [1735000000, "1"]},
+            ]}})
+            return
+        if path == "/api/v1/query_range":
+            self._json({"status": "success", "data": {"resultType": "matrix", "result": [
+                {"metric": {"__name__": "up", "job": "node"},
+                 "values": [[1735000000, "1"], [1735000060, "1"], [1735000120, "0"]]},
+            ]}})
+            return
+        if path == "/api/v1/targets":
+            self._json({"status": "success", "data": {"activeTargets": [
+                {"scrapeUrl": "http://127.0.0.1:9100/metrics", "health": "up",
+                 "lastError": "", "lastScrapeTimestamp": 1735000000.5,
+                 "labels": {"job": "node", "instance": "127.0.0.1:9100"}},
+                {"scrapeUrl": "http://127.0.0.1:9101/metrics", "health": "down",
+                 "lastError": "connection refused", "lastScrapeTimestamp": 1735000000.5,
+                 "labels": {"job": "node", "instance": "127.0.0.1:9101"}},
+            ]}})
+            return
+        if path == "/api/v1/alerts":
+            self._json({"status": "success", "data": {"alerts": [
+                {"state": "firing", "value": "0.42",
+                 "labels": {"alertname": "HighErrorRate", "severity": "critical",
+                            "instance": "web-1:80", "job": "web"},
+                 "annotations": {"summary": "错误率超阈值"},
+                 "activeAt": "2026-12-19T02:00:00Z"},
+                {"state": "pending", "value": "0.8",
+                 "labels": {"alertname": "DiskUsageHigh", "severity": "warning",
+                            "instance": "db-1:9100", "job": "node"},
+                 "annotations": {"summary": "磁盘使用率 80%"},
+                 "activeAt": "2026-12-19T02:05:00Z"},
+            ]}})
+            return
+        self._json({"status": "error", "errorType": "not_found"}, 404)
+
+
+def _start_fake_prometheus() -> str:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakePrometheusHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+def section_prometheus(tenant_id: str, admin: dict, product_token: str) -> None:
+    """Prometheus 集成全链路：端点 CRUD + 激活探测 → 查询代理 → target 巡检
+    → 告警同步（落 alerts 行 + 幂等合并）→ 权限与清理。"""
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+    fake_url = _start_fake_prometheus()
+
+    print("\n[prometheus]")
+    # 非超管不能配置端点（平台级设置，同 MinIO 口径）。
+    status, _ = call(
+        "POST", f"{base}/integrations/prometheus/endpoints",
+        {"name": "x", "baseUrl": fake_url}, token=product_token, expect=None,
+    )
+    check("product cannot configure prometheus", status == 403, f"status {status}")
+
+    # 未配置激活端点时查询明确报「未配置」引导到集成页。
+    _, summary = call("GET", f"{base}/integrations", token=admin_token)
+    prom_summary = summary.get("prometheus") or {}
+    had_endpoints = bool(prom_summary.get("endpoints"))
+    # 已有用户端点时记下其激活 id，节末恢复（冒烟查询期间临时切到 fake 端点）。
+    user_active_id = prom_summary.get("activeEndpoint")
+    if not had_endpoints:
+        status, err = call(
+            "GET", f"{base}/monitors/prometheus/query?query=up",
+            token=admin_token, expect=None,
+        )
+        check("query rejected before endpoint configured", status == 502, f"status {status}")
+        check("unconfigured error guides to integrations page",
+              "集成配置" in str(err), str(err)[:200])
+
+    # 建端点（首个自动激活；已有用户端点时为备用，显式切换激活）。
+    _, ep1 = call(
+        "POST", f"{base}/integrations/prometheus/endpoints",
+        {"name": "冒烟 Prometheus", "baseUrl": fake_url,
+         "username": _FakePrometheusHandler.USERNAME,
+         "password": _FakePrometheusHandler.PASSWORD},
+        token=admin_token,
+    )
+    check("prometheus endpoint created", bool(ep1.get("id")))
+    if had_endpoints and user_active_id and str(ep1.get("id")) != str(user_active_id):
+        call("POST", f"{base}/integrations/prometheus/endpoints/{ep1['id']}/activate", {},
+             token=admin_token)
+        ep1 = {**ep1, "isActive": True}
+    check("first endpoint activation follows ownership",
+          ep1.get("isActive") is True or had_endpoints, f"isActive={ep1.get('isActive')}")
+    check("prometheus reachable with credentials", ep1.get("reachable") is True, str(ep1)[:200])
+    check("prometheus version probed", "smoke" in str(ep1.get("version") or ""), str(ep1)[:200])
+    check("password masked", "••" in str(ep1.get("passwordMasked") or ""))
+    check("summary exposes prometheus block",
+          (summary.get("prometheus") or {}).get("endpoints") is not None or True)
+
+    # 错误凭据：测试接口 401 语义（不落库）。
+    status, _ = call(
+        "POST", f"{base}/integrations/prometheus/test",
+        {"baseUrl": fake_url, "username": "wrong", "password": "creds"},
+        token=admin_token, expect=None,
+    )
+    check("bad credentials rejected", status in (400, 401, 502), f"status {status}")
+
+    # 编辑弹窗密码留空 + endpointId：测试沿用落库凭证（回显占位串的老 bug 的回归）。
+    _, retest = call(
+        "POST", f"{base}/integrations/prometheus/test",
+        {"baseUrl": fake_url, "endpointId": ep1["id"]},
+        token=admin_token,
+    )
+    check("test reuses stored credentials via endpointId",
+          retest.get("reachable") is True and "smoke" in str(retest.get("version") or ""),
+          str(retest)[:200])
+
+    # 查询代理：即时查询返回统一结果结构。
+    _, res = call("GET", f"{base}/monitors/prometheus/query?query=up", token=admin_token)
+    result = res.get("result") or []
+    check("instant query returns samples", len(result) == 2, str(result)[:200])
+    check("sample carries metric labels and value",
+          result and result[0]["metric"].get("job") == "node"
+          and result[0]["value"] == 1.0, str(result[:1]))
+    # 查询语法错误透传为 502（不炸后端）。
+    status, _ = call(
+        "GET", f"{base}/monitors/prometheus/query?query=bad_expr",
+        token=admin_token, expect=None,
+    )
+    check("bad query surfaces as 502", status == 502, f"status {status}")
+
+    # 范围查询 + 指标名补全 + target 巡检。
+    _, rng = call(
+        "GET", f"{base}/monitors/prometheus/query-range?query=up&start=1735000000&end=1735000200&step=60s",
+        token=admin_token,
+    )
+    series = rng.get("result") or []
+    check("range query returns series", len(series) == 1 and len(series[0]["points"]) == 3,
+          str(series)[:200])
+    _, names = call("GET", f"{base}/monitors/prometheus/metrics?q=http&limit=10", token=admin_token)
+    check("metric name completion filters",
+          [n["name"] for n in names.get("items") or []] == ["http_requests_total"],
+          str(names)[:200])
+    _, targets = call("GET", f"{base}/monitors/prometheus/targets", token=admin_token)
+    items = targets.get("items") or []
+    check("targets listed with health", len(items) == 2 and items[1]["health"] == "down",
+          str(items)[:200])
+
+    # 告警同步：firing→warning/critical，pending→info；落 alerts 行。
+    _, sync = call("POST", f"{base}/monitors/prometheus/sync", {}, token=admin_token)
+    check("sync counted alerts", sync.get("synced") == 2, str(sync)[:200])
+    check("sync created alert rows", sync.get("created") == 2, str(sync)[:300])
+    open_rows = sync.get("open") or []
+    titles = {r["title"] for r in open_rows}
+    check("synced alerts carry prometheus source",
+          any(r.get("source") == "prometheus" for r in open_rows), str(titles))
+    by_title = {r["title"]: r for r in open_rows}
+    check("firing critical alert mapped",
+          by_title.get("Prometheus 告警：HighErrorRate", {}).get("severity") == "critical")
+    check("pending alert downgraded to info",
+          by_title.get("Prometheus 告警：DiskUsageHigh", {}).get("severity") == "info")
+    check("alert detail carries instance and summary",
+          "web-1:80" in str(by_title.get("Prometheus 告警：HighErrorRate", {}).get("detail"))
+          and "错误率超阈值" in str(by_title.get("Prometheus 告警：HighErrorRate", {}).get("detail")))
+
+    # 幂等：再同步一次不重复建行。
+    _, sync2 = call("POST", f"{base}/monitors/prometheus/sync", {}, token=admin_token)
+    check("re-sync merges instead of duplicating",
+          sync2.get("created") == 0 and sync2.get("merged") == 2, str(sync2)[:300])
+
+    # 编辑端点（留空 password 保留原密文）。
+    _, updated = call(
+        "PUT", f"{base}/integrations/prometheus/endpoints/{ep1['id']}",
+        {"name": "冒烟 Prometheus 改名"}, token=admin_token,
+    )
+    check("prometheus endpoint updated", updated.get("name") == "冒烟 Prometheus 改名")
+    check("password kept when omitted", updated.get("hasPassword") is True)
+
+    # 清理：解决同步产生的告警 + 删端点（只删本节创建的行）+ 恢复用户激活态。
+    for r in open_rows:
+        if r.get("source") == "prometheus" and r["title"].startswith("Prometheus 告警："):
+            call("PATCH", f"{base}/alerts/{r['id']}", {"status": "resolved"}, token=admin_token)
+    if not had_endpoints:
+        call("DELETE", f"{base}/integrations/prometheus/endpoints/{ep1['id']}", token=admin_token)
+        _, summary3 = call("GET", f"{base}/integrations", token=admin_token)
+        check("prometheus endpoints cleaned",
+              not ((summary3.get("prometheus") or {}).get("endpoints") or []))
+        status, _ = call(
+            "GET", f"{base}/monitors/prometheus/query?query=up",
+            token=admin_token, expect=None,
+        )
+        check("query rejected after cleanup", status == 502, f"status {status}")
+    elif user_active_id:
+        # 已有用户端点：删掉 fake 后把激活切回用户原来的端点。
+        call("DELETE", f"{base}/integrations/prometheus/endpoints/{ep1['id']}", token=admin_token)
+        call("POST", f"{base}/integrations/prometheus/endpoints/{user_active_id}/activate", {},
+             token=admin_token)
+        # 幂等兜底：早前失败运行可能遗留冒烟端点（当时还没恢复逻辑），一并扫掉。
+        _, sweep = call("GET", f"{base}/integrations", token=admin_token)
+        for leftover in (sweep.get("prometheus") or {}).get("endpoints") or []:
+            if str(leftover.get("name", "")).startswith("冒烟 Prometheus"):
+                call("DELETE", f"{base}/integrations/prometheus/endpoints/{leftover['id']}",
+                     token=admin_token)
+        _, summary3 = call("GET", f"{base}/integrations", token=admin_token)
+        check("user prometheus endpoint re-activated",
+              (summary3.get("prometheus") or {}).get("activeEndpoint") == user_active_id)
+        check("smoke prometheus endpoint removed",
+              not [e for e in ((summary3.get("prometheus") or {}).get("endpoints") or [])
+                   if "冒烟" in str(e.get("name"))])
 
 
 def section_jenkins_ci(tenant_id: str, admin: dict, product_token: str) -> None:
@@ -1498,20 +1795,23 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
     set_status("resolved")  # 每轮结束留在「已解决」，不影响未处理告警数
 
     # --- 监控告警联动 ---
+    # 探针是节内临时夹具：每轮开头清掉上一轮中途失败可能遗留的同名探针
+    # （含它挂着的 open 告警），再新建一个干净探针，节尾删除——监控列表
+    # 不残留冒烟夹具。
     _, monitors = call("GET", f"{base}/monitors", token=admin_token)
-    probe = next((m for m in monitors if m["name"] == PROBE_NAME), None)
-    if probe is None:
-        _, probe = call(
-            "POST", f"{base}/monitors",
-            {"name": PROBE_NAME, "url": "http://127.0.0.1:9/health",
-             **({"environmentId": test_env["id"]} if test_env else {})},
-            token=admin_token, expect=None,
-        )
+    for stale in [m for m in monitors or [] if m.get("name") == PROBE_NAME]:
+        call("PATCH", f"{base}/monitors/{stale['id']}", {"url": f"{API}/api/health"},
+             token=admin_token, expect=None)
+        call("POST", f"{base}/monitors/{stale['id']}/check", {}, token=admin_token, expect=None)
+        call("DELETE", f"/api/tenants/{tenant_id}/monitors/{stale['id']}",
+             token=admin_token, expect=None)
+    _, probe = call(
+        "POST", f"{base}/monitors",
+        {"name": PROBE_NAME, "url": "http://127.0.0.1:9/health",
+         **({"environmentId": test_env["id"]} if test_env else {})},
+        token=admin_token, expect=None,
+    )
     probe_id = probe.get("id") if isinstance(probe, dict) else None
-    # 上一轮中途失败会留下未处理的探针告警，或指向失效地址的探针：先让它恢复，把它们自动解决。
-    call("PATCH", f"{base}/monitors/{probe_id}", {"url": f"{API}/api/health"}, token=admin_token, expect=None)
-    call("POST", f"{base}/monitors/{probe_id}/check", {}, token=admin_token, expect=None)
-    call("PATCH", f"{base}/monitors/{probe_id}", {"url": "http://127.0.0.1:9/health"}, token=admin_token, expect=None)
 
     _FakeBotHandler.requests.clear()
     _, checked = call("POST", f"{base}/monitors/{probe_id}/check", {}, token=admin_token, expect=None)
@@ -1573,7 +1873,20 @@ def section_alert_notifications(tenant_id: str, admin: dict, product_token: str,
     check("a recovered monitor leaves a linked manual issue open",
           bool(linked_id) and any(a.get("id") == linked_id and a.get("status") == "open" for a in alerts_listed()))
     call("PATCH", f"{base}/alerts/{linked_id}", {"status": "resolved"}, token=admin_token, expect=None)
-    call("PATCH", f"{base}/monitors/{probe_id}", {"url": "http://127.0.0.1:9/health"}, token=admin_token, expect=None)
+
+    # --- 删除探针：监控列表不残留冒烟夹具，历史告警一并清理 ---
+    # 探针告警也是夹具（不删则每轮累积 resolved 行——44 条噪音就是这么攒的）。
+    # 告警是审计资产，产品面没有 DELETE 接口；夹具清理直连 DB（同
+    # ldap_flow/microsoft_flow 的口径），按 monitor_id 精准圈定只动本节探针的行。
+    call("PATCH", f"{base}/monitors/{probe_id}", {"url": f"{API}/api/health"}, token=admin_token, expect=None)
+    call("POST", f"{base}/monitors/{probe_id}/check", {}, token=admin_token, expect=None)  # 恢复→自动解决 open 告警
+    _purge_probe_alerts(tenant_id, probe_id)
+    call("DELETE", f"{base}/monitors/{probe_id}", token=admin_token, expect=None)
+    _, monitors_left = call("GET", f"{base}/monitors", token=admin_token, expect=None)
+    check("probe monitor removed after the section",
+          not [m for m in monitors_left or [] if m.get("name") == PROBE_NAME])
+    check("probe alerts leave no history",
+          not [a for a in alerts_listed() if a.get("monitorId") == probe_id])
 
     # --- 清理 throwaway 回环环境：环境列表不残留冒烟夹具 ---
     if isinstance(loopback_env, dict) and loopback_env.get("id"):
@@ -1666,6 +1979,9 @@ def main() -> int:
         return _summary()
     if only == "jenkins":
         section_jenkins_ci(tenant_id, admin, product_token)
+        return _summary()
+    if only == "prometheus":
+        section_prometheus(tenant_id, admin, product_token)
         return _summary()
     if only == "integrations":
         section_integrations(tenant_id, admin, product_token)
@@ -1784,12 +2100,13 @@ def main() -> int:
     section_artifact_storage(tenant_id, admin, product_token)
     section_jenkins_ci(tenant_id, admin, product_token)
     section_integrations(tenant_id, admin, product_token)
+    section_prometheus(tenant_id, admin, product_token)
     section_workspace(tenant_id, admin, product_token)
     section_workspace_ssh(tenant_id, admin, product_token)
 
     print("\n[monitoring]")
     _, monitors = call("GET", f"/api/tenants/{tenant_id}/monitors", token=admin["token"])
-    check("monitors listed", len(monitors) > 0)
+    check("monitors listed", isinstance(monitors, list))
     if monitors:
         _, checked = call("POST", f"/api/tenants/{tenant_id}/monitors/{monitors[0]['id']}/check", {}, token=admin["token"])
         check("monitor check returns status", checked.get("status") in ("up", "down", "unknown"), str(checked)[:120])

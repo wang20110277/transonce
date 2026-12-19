@@ -1,7 +1,7 @@
 import { useEffect, useState, type FC, type ReactNode } from "react";
 import {
   Gitlab, Server, Database, Plus, Pencil, Trash2, Loader2, RefreshCw,
-  CheckCircle2, Zap, Boxes, ShieldAlert, ExternalLink, TriangleAlert,
+  CheckCircle2, Zap, Boxes, ShieldAlert, ExternalLink, TriangleAlert, Activity,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,10 @@ import { Modal } from "../components/TeamSelect";
 import { api } from "../services/api";
 import { useSession } from "../lib/session";
 import { refreshWorkspace, useWorkspace } from "../lib/store";
-import type { GitlabConnection, IntegrationsSummary, JenkinsConnection, StorageEndpointView } from "../types";
+import type {
+  GitlabConnection, IntegrationsSummary, JenkinsConnection, StorageEndpointView,
+  PrometheusEndpointView,
+} from "../types";
 
 export function Integrations() {
   const tenant = useSession((s) => s.currentTenant)!;
@@ -26,6 +29,7 @@ export function Integrations() {
   const [gitlabModal, setGitlabModal] = useState<{ conn: GitlabConnection | null } | null>(null);
   const [jenkinsModal, setJenkinsModal] = useState<{ conn: JenkinsConnection | null } | null>(null);
   const [storageModal, setStorageModal] = useState<{ endpoint: StorageEndpointView | null } | null>(null);
+  const [prometheusModal, setPrometheusModal] = useState<{ endpoint: PrometheusEndpointView | null } | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -45,7 +49,7 @@ export function Integrations() {
   // summary 到达后补全存储段与 canManage。
   const gitlab = summary?.gitlab ?? gitlabConnections;
   const jenkins = summary?.jenkins ?? jenkinsConnections;
-  const canManage = summary?.canManage ?? { gitlab: false, jenkins: false, storage: false };
+  const canManage = summary?.canManage ?? { gitlab: false, jenkins: false, storage: false, prometheus: false };
 
   const activate = async (kind: "gitlab" | "jenkins", name: string, cid: string) => {
     setError(null);
@@ -63,7 +67,7 @@ export function Integrations() {
     <div className="space-y-5">
       <PageHeader
         title="集成配置"
-        description="GitLab、Jenkins 与对象存储（MinIO）的统一配置入口：各业务页面读取这里的激活配置。"
+        description="GitLab、Jenkins、对象存储（MinIO）与监控（Prometheus）的统一配置入口：各业务页面读取这里的激活配置。"
         actions={
           <Button variant="outline" size="sm" onClick={load}>
             {loading ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-2" />} 刷新
@@ -184,6 +188,38 @@ export function Integrations() {
         }}
       />
 
+      {/* Prometheus 监控 */}
+      <PrometheusSection
+        summary={summary}
+        canManage={canManage.prometheus}
+        onAdd={() => setPrometheusModal({ endpoint: null })}
+        onEdit={(e) => setPrometheusModal({ endpoint: e })}
+        onActivate={async (e) => {
+          setError(null);
+          setNotice(null);
+          try {
+            const res = await api.integrations.activatePrometheus(tid, e.id);
+            setNotice(
+              res.reachable
+                ? `已激活 ${e.name}（Prometheus ${res.version ?? ""} 可达）`
+                : `已激活 ${e.name}，但当前无法连通 Prometheus（监控查询与告警同步会受影响）`,
+            );
+            await load();
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+          }
+        }}
+        onRemove={async (e) => {
+          if (!confirm(`删除 Prometheus 端点「${e.name}」？`)) return;
+          try {
+            await api.integrations.removePrometheus(tid, e.id);
+            await load();
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+          }
+        }}
+      />
+
       {gitlabModal && (
         <GitlabConnModal
           conn={gitlabModal.conn}
@@ -203,6 +239,13 @@ export function Integrations() {
           endpoint={storageModal.endpoint}
           onClose={() => setStorageModal(null)}
           onSaved={async () => { setStorageModal(null); await load(); }}
+        />
+      )}
+      {prometheusModal && (
+        <PrometheusEndpointModal
+          endpoint={prometheusModal.endpoint}
+          onClose={() => setPrometheusModal(null)}
+          onSaved={async () => { setPrometheusModal(null); await load(); }}
         />
       )}
     </div>
@@ -608,6 +651,196 @@ function StorageEndpointModal({ endpoint, onClose, onSaved }: { endpoint: Storag
           <div className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>取消</Button>
             <Button onClick={save} disabled={busy || !form.endpoint.trim() || !form.accessKey.trim() || (!endpoint && !form.secretKey.trim())}>
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : "保存"}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// --- Prometheus 分节 -------------------------------------------------------
+
+const PrometheusSection: FC<{
+  summary: IntegrationsSummary | null;
+  canManage: boolean;
+  onAdd: () => void;
+  onEdit: (e: PrometheusEndpointView) => void;
+  onActivate: (e: PrometheusEndpointView) => Promise<void>;
+  onRemove: (e: PrometheusEndpointView) => Promise<void>;
+}> = ({ summary, canManage, onAdd, onEdit, onActivate, onRemove }) => {
+  const prom = summary?.prometheus ?? null;
+  const endpoints = (prom?.endpoints ?? []) as PrometheusEndpointView[];
+  const activeId = prom?.activeEndpoint ?? null;
+  return (
+    <section className="space-y-2">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-sm font-semibold text-muted-foreground flex items-center gap-1.5">
+            <span className="w-7 h-7 rounded-lg bg-rose-500/10 text-rose-600 flex items-center justify-center">
+              <Activity className="w-4.5 h-4.5" />
+            </span>
+            监控（Prometheus）
+          </h2>
+          <p className="text-[11px] text-muted-foreground mt-1 ml-8.5">
+            运维监控页的指标查询、target 巡检与告警同步只走激活端点；未配置时相关面板会提示到本页配置。
+          </p>
+        </div>
+        {canManage && (
+          <Button size="sm" variant="outline" onClick={onAdd}><Plus className="w-4 h-4 mr-1.5" /> 添加端点</Button>
+        )}
+      </div>
+      {prom === null ? (
+        <p className="text-xs text-muted-foreground">Prometheus 配置仅超级管理员可见。</p>
+      ) : !endpoints.length ? (
+        <EmptyState
+          icon={Activity}
+          title="还没有落库的 Prometheus 端点"
+          description="尚未配置监控数据源——运维监控页的 PromQL 查询、target 巡检与告警同步不可用，请添加并激活端点。"
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {endpoints.map((e) => {
+            const is_active = e.id === activeId;
+            return (
+              <Card key={e.id} className="p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-semibold flex items-center gap-2 truncate">
+                      {e.name}
+                      {is_active ? <Pill tone="green"><Zap className="w-3 h-3 mr-1 inline" />激活</Pill> : <Pill tone="gray">备用</Pill>}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground truncate mt-0.5 font-mono">
+                      {e.baseUrl}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      {e.username ? `Basic Auth ${e.username} · 密码 ${e.passwordMasked ?? "未配置"}` : "匿名访问"}
+                      {e.insecureTls ? " · 跳过 TLS 校验" : ""}
+                    </p>
+                  </div>
+                  {canManage && (
+                    <div className="flex gap-1 shrink-0">
+                      {!is_active && (
+                        <Button variant="ghost" size="sm" className="h-8 text-xs" title="设为激活端点" onClick={() => onActivate(e)}>
+                          <Zap className="w-3.5 h-3.5 mr-1" /> 激活
+                        </Button>
+                      )}
+                      <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => onEdit(e)}><Pencil className="w-4 h-4" /></Button>
+                      <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => onRemove(e)}><Trash2 className="w-4 h-4" /></Button>
+                    </div>
+                  )}
+                </div>
+              </Card>
+            );
+          })}
+          {!prom.configured && (
+            <div className="lg:col-span-2 rounded-lg border border-amber-300/60 bg-amber-50/50 dark:bg-amber-950/20 dark:border-amber-800/50 px-3 py-2 text-xs text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
+              <TriangleAlert className="w-3.5 h-3.5 shrink-0" />
+              当前没有激活端点——运维监控页的 Prometheus 查询与告警同步将报「未配置」，请激活上方任一端点。
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+};
+
+function PrometheusEndpointModal({ endpoint, onClose, onSaved }: { endpoint: PrometheusEndpointView | null; onClose: () => void; onSaved: () => Promise<void> }) {
+  const tenant = useSession((s) => s.currentTenant)!;
+  const tid = tenant.tenant.id;
+  const [form, setForm] = useState({
+    name: endpoint?.name ?? "",
+    baseUrl: endpoint?.baseUrl ?? "",
+    username: endpoint?.username ?? "",
+    password: "",
+    insecureTls: endpoint?.insecureTls ?? false,
+  });
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const test = async () => {
+    setTesting(true);
+    setError(null);
+    setTestResult(null);
+    try {
+      // 凭证留空时带 endpointId：后端沿用落库的密文凭证测试，
+      // 编辑弹窗不回显密码，绝不能把「沿用已存密码」占位串当真密码发出去。
+      const body: { baseUrl: string; username?: string; password?: string; insecureTls?: boolean; endpointId?: string } = {
+        baseUrl: form.baseUrl,
+        username: form.username,
+        insecureTls: form.insecureTls,
+      };
+      if (form.password.trim()) body.password = form.password.trim();
+      if (endpoint && !body.password) body.endpointId = endpoint.id;
+      const res = await api.integrations.testPrometheus(tid, body);
+      setTestResult(
+        res.reachable
+          ? `连接成功${res.version && res.version !== "unknown" ? `，版本 ${res.version}` : ""}`
+          : "连接失败",
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const body = {
+        name: form.name, baseUrl: form.baseUrl, username: form.username,
+        insecureTls: form.insecureTls,
+      };
+      if (endpoint) await api.integrations.updatePrometheus(tid, endpoint.id, { ...body, password: form.password });
+      else await api.integrations.createPrometheus(tid, { ...body, password: form.password });
+      await onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={endpoint ? `编辑 Prometheus 端点：${endpoint.name}` : "添加 Prometheus 端点"} onClose={onClose} wide>
+      <div className="space-y-3">
+        <div>
+          <label className="text-sm font-medium">名称</label>
+          <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className="mt-1.5" placeholder="例如：公司 Prometheus" />
+        </div>
+        <div>
+          <label className="text-sm font-medium">Prometheus 地址</label>
+          <Input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} className="mt-1.5 font-mono" placeholder="http://182.92.151.228:9090" />
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="text-sm font-medium">用户名 <span className="text-muted-foreground font-normal">（可选，Basic Auth）</span></label>
+            <Input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} className="mt-1.5 font-mono" />
+          </div>
+          <div>
+            <label className="text-sm font-medium">密码</label>
+            <Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className="mt-1.5"
+              placeholder={endpoint?.hasPassword ? `当前 ${endpoint.passwordMasked}，留空保持不变` : "无认证可留空；加密存储，只回掩码"} />
+          </div>
+        </div>
+        <label className="flex items-center gap-2 text-sm cursor-pointer">
+          <input type="checkbox" checked={form.insecureTls} onChange={(e) => setForm({ ...form, insecureTls: e.target.checked })} className="accent-primary" />
+          自签名 / IP 证书（跳过 TLS 校验）
+        </label>
+        {testResult && <p className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> {testResult}</p>}
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        <div className="flex justify-between gap-2 border-t pt-3">
+          <Button variant="outline" onClick={test} disabled={testing || !form.baseUrl.trim()}>
+            {testing ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} 测试连接
+          </Button>
+          <div className="flex gap-2">
+            <Button variant="ghost" onClick={onClose}>取消</Button>
+            <Button onClick={save} disabled={busy || !form.baseUrl.trim()}>
               {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : "保存"}
             </Button>
           </div>

@@ -38,6 +38,8 @@ AGENT_AGENTIC_DISALLOWED_TOOLS = os.getenv("AGENT_AGENTIC_DISALLOWED_TOOLS", "")
 GITLAB_TIMEOUT_SECONDS = int(os.getenv("GITLAB_TIMEOUT_SECONDS", "15"))
 # Outbound Jenkins API timeout for connection tests, job syncs and build polling.
 JENKINS_TIMEOUT_SECONDS = int(os.getenv("JENKINS_TIMEOUT_SECONDS", "15"))
+# Outbound Prometheus API timeout for connection tests, queries and alert syncs.
+PROMETHEUS_TIMEOUT_SECONDS = int(os.getenv("PROMETHEUS_TIMEOUT_SECONDS", "15"))
 # 绑定 Jenkins 的流水线 run 轮询真实构建状态的最长等待秒数；超时按 running 收尾，
 # 用户可在运行历史里点「同步状态」继续跟进。
 JENKINS_RUN_MAX_WAIT_SECONDS = int(os.getenv("JENKINS_RUN_MAX_WAIT_SECONDS", "300"))

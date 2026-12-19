@@ -473,6 +473,28 @@ export type StorageEndpointView = StorageEndpoint & {
   isActive: boolean;
 };
 
+// --- Prometheus 监控端点（平台级，同 MinIO 口径） --------------------------
+
+export type PrometheusEndpoint = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  username: string;
+  hasPassword?: boolean;
+  passwordMasked?: string | null;
+  insecureTls: boolean;
+  isActive?: boolean;
+};
+
+export type PrometheusEndpointView = PrometheusEndpoint & {
+  hasPassword: boolean;
+  passwordMasked: string | null;
+  isActive: boolean;
+  /** 创建/激活接口附带的连通性探测结果。 */
+  reachable?: boolean;
+  version?: string;
+};
+
 export type IntegrationsSummary = {
   gitlab: GitlabConnection[];
   jenkins: JenkinsConnection[];
@@ -482,8 +504,14 @@ export type IntegrationsSummary = {
     /** 是否已有激活端点（false = 未配置，制品上传/下载会直接报错）。 */
     configured: boolean;
   } | null;
+  /** Prometheus 监控端点（平台级，超管可见；普通成员为 null）。 */
+  prometheus: {
+    endpoints: PrometheusEndpoint[];
+    activeEndpoint: string | null;
+    configured: boolean;
+  } | null;
   executionMode: string;
-  canManage: { gitlab: boolean; jenkins: boolean; storage: boolean };
+  canManage: { gitlab: boolean; jenkins: boolean; storage: boolean; prometheus: boolean };
 };
 
 export type GitRepo = {
@@ -566,6 +594,38 @@ export type Monitor = {
   createdAt: string;
 };
 
+// --- Prometheus 监控查询（走集成页激活端点） -------------------------------
+
+/** 即时查询样本：metric 标签 + 最新值。 */
+export type PromSample = {
+  metric: Record<string, string>;
+  value: number | null;
+  ts: number | null;
+};
+
+/** 范围查询序列：一条时间线 + 采样点。 */
+export type PromSeries = {
+  metric: Record<string, string>;
+  points: { ts: number; value: number | null }[];
+};
+
+/** target 巡检条目：Prometheus 抓取对象的健康状态。 */
+export type PromTarget = {
+  scrapeUrl?: string | null;
+  health: "up" | "down" | "unknown" | string;
+  lastError?: string | null;
+  lastScrape?: number | null;
+  labels: Record<string, string>;
+};
+
+/** 告警同步结果：计数 + 当前 open 的同步告警。 */
+export type PromSyncResult = {
+  synced: number;
+  created: number;
+  merged: number;
+  open: Alert[];
+};
+
 export type AlertChannelEvent = "monitor" | "manual" | "status";
 
 // 一个告警通道对应一个群机器人。地址和密钥只写不读，接口只返回掩码。
@@ -611,7 +671,7 @@ export type AlertDelivery = {
 export type Alert = {
   id: string;
   tenantId?: string;
-  source?: "monitor" | "manual";
+  source?: "monitor" | "manual" | "prometheus";
   monitorId?: string | null;
   monitorName?: string | null;
   environmentId?: string | null;
