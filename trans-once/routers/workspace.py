@@ -988,11 +988,16 @@ def _env_ssh_spec_from_row(row: dict) -> workspace_ssh.SshHostSpec:
 
 
 def _pin_env_fingerprint(tenant_id: str, env_id: str, fingerprint: str) -> None:
-    """把 host key 指纹写进 environments.config.sshFingerprint（幂等）。"""
+    """把 host key 指纹写进 environments.config.sshFingerprint（幂等）。
+
+    jsonb_build_object 全参数化——指纹是 hex 串，直接拼进 jsonb 字面量
+    会被当 numeric 解析（'2a45...' 以数字开头时炸语法），永远不要拼。"""
     from db import execute as _execute
 
     _execute(
-        "UPDATE environments SET config = config || '{\"sshFingerprint\": %s}'::jsonb WHERE id=%s AND tenant_id=%s",
+        """UPDATE environments
+           SET config = coalesce(config, '{}'::jsonb) || jsonb_build_object('sshFingerprint', %s)
+           WHERE id=%s AND tenant_id=%s""",
         (fingerprint, env_id, tenant_id),
     )
 
@@ -1052,17 +1057,18 @@ async def ssh_session_open(
     loop = asyncio.get_running_loop()
 
     def _connect():
+        # 主 loop 随闭包带入（_open 在线程池里跑，读协程要投回主 loop）。
         # 环境未 pin 指纹：首连先 probe 拿指纹（TOFU），再按该指纹建会话。
         if is_env and fingerprint is None:
             probed = workspace_ssh.probe_host(spec)
             _pin_env_fingerprint(tenant_id, host_id[len("env-"):], probed["fingerprint"])
             return workspace_ssh.open_session(
                 tenant_id, str(ctx.user["id"]), spec, cols, rows,
-                host_key_fingerprint=probed["fingerprint"],
+                host_key_fingerprint=probed["fingerprint"], loop=loop,
             )
         return workspace_ssh.open_session(
             tenant_id, str(ctx.user["id"]), spec, cols, rows,
-            host_key_fingerprint=fingerprint,
+            host_key_fingerprint=fingerprint, loop=loop,
         )
 
     try:

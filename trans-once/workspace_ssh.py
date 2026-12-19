@@ -91,7 +91,8 @@ class SshSession:
     """
 
     def __init__(self, sid: str, spec: SshHostSpec, cols: int, rows: int,
-                 host_key_fingerprint: str | None = None):
+                 host_key_fingerprint: str | None = None,
+                 loop: asyncio.AbstractEventLoop | None = None):
         self.id = sid
         self.spec = spec
         self.cols = cols
@@ -100,7 +101,8 @@ class SshSession:
         self.exited = False
         self.exit_code: int | None = None
         self.error: str | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
+        # 主 loop 由工厂传入（open_session 在主线程调用，_open 在线程池跑）。
+        self._loop = loop
         self._frames = FrameBuffer()
         self._client: paramiko.SSHClient | None = None
         self._channel: paramiko.Channel | None = None
@@ -151,36 +153,42 @@ class SshSession:
     # --- 连接生命周期 --------------------------------------------------------
 
     def _open(self, cols: int, rows: int) -> None:
-        """同步拨号 + 开交互 shell（在路由的 async 上下文里跑线程池）。"""
-        try:
-            self._loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._loop = None
+        """同步拨号 + 开交互 shell（路由层放线程池执行，本函数不在 loop 线程）。
+
+        self._loop 由构造前的调用方（open_session 工厂）从主线程传入——
+        在这里 get_running_loop() 会 RuntimeError（线程池没有 loop）。"""
+        loop = self._loop
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        try:
-            client.load_host_keys("/dev/null")  # 占位：host key 全部走显式 pin/比较
-        except OSError:
-            pass
-
-        # host key 校验：pin 过指纹 → 只接受该指纹；没 pin → 拒绝（路由层
-        # 在建会话前用 probe_host_key 单独完成首连 pin，这里永远是拒绝态）。
+        # host key 校验：指纹格式统一为 get_fingerprint().hex()（路由层 probe
+        # 与本类比对共用同一格式）。pin 过 → 只接受该指纹；没 pin → 拒绝
+        # （路由层在建会话前用 probe_host 完成首连 pin，这里永远是拒绝态）。
         pinned = self._pinned_fingerprint
-        expected: bytes | None = None
-        if pinned:
-            expected = paramiko.util.safe_b64decode(pinned) if not pinned.startswith("SHA256:") else paramiko.util.hexlify(
-                paramiko.util.safe_b64decode(pinned[len("SHA256:"):])
-            )
 
-        class _Policy(paramiko.MissingHostKeyPolicy):
+        class _PinnedPolicy(paramiko.MissingHostKeyPolicy):
+            """指纹信任策略：host key 未知时按 pin 的指纹就地裁决。
+
+            paramiko 的信任链是 client.host_keys（load_host_keys/load_system），
+            我们不加载任何外部 known_hosts——所有 key 都走 missing_host_key，
+            在这里与 pin 指纹比对：一致 → 接受（写入本次连接的 host_keys），
+            不一致/未 pin → 拒绝。握手期拦截，不留连后补验窗口。"""
+
             def missing_host_key(self, client, hostname, key):
+                got = key.get_fingerprint().hex()
+                if pinned and got == pinned:
+                    client.get_host_keys().add(hostname, key.get_name(), key)
+                    return
+                if pinned:
+                    raise paramiko.SSHException(
+                        f"远程主机 host key 与已信任指纹不一致（疑似中间人）：期望 {pinned[:16]}…，实际 {got[:16]}…"
+                    )
                 raise paramiko.SSHException(
-                    f"远程主机的 host key 未知（{key.get_name()} {key.get_fingerprint().hex()}），请先在主机列表完成信任"
+                    f"远程主机的 host key 未知（{key.get_name()} {got}），请先完成信任"
                 )
 
-        client.set_missing_host_key_policy(_Policy())
+        client.set_missing_host_key_policy(_PinnedPolicy())
+        # load_system_host_keys 不调：host key 信任完全由平台档案决定，
+        # 服务器本机 ~/.ssh/known_hosts 与租户资产无关。
 
-        transport_kwargs: dict = {}
         client.connect(
             hostname=self.spec.hostname,
             port=self.spec.port,
@@ -191,7 +199,6 @@ class SshSession:
             timeout=CONNECT_TIMEOUT,
             banner_timeout=CONNECT_TIMEOUT,
             auth_timeout=CONNECT_TIMEOUT,
-            **transport_kwargs,
         )
         # 私钥认证：connect(password=...) 不接受 key 对象时改为显式认证。
         if self.spec.private_key:
@@ -206,23 +213,21 @@ class SshSession:
         transport = client.get_transport()
         if transport is None:
             raise ValueError("SSH 会话建立失败（transport 缺席）")
-        channel = transport.open_session(
-            kind="session", timeout=CONNECT_TIMEOUT, window_size=None, max_packet_size=None,
-        )
+        # open_session(timeout=) 是「通道打开」等待秒；窗口/包上限用默认
+        # （paramiko 自动协商），不传 window_size/max_packet_size。
+        channel = transport.open_session(timeout=CONNECT_TIMEOUT)
         channel.get_pty(term="xterm-256color", width=cols, height=rows)
         channel.invoke_shell()
         self._channel = channel
         # 读协程 + 看门狗：channel 输出推帧；半开连接兜底检测。
-        asyncio.get_running_loop().create_task(self._reader(channel))
-        asyncio.get_running_loop().create_task(self._watchdog(channel))
-        # 已 pin 时校验本次指纹（connect 已按 policy 允许系统 known_hosts，
-        # 这里把「非 pin 指纹」的降级连接显式拒绝）。
-        if pinned:
-            server_key = transport.get_remote_server_key()
-            if server_key is None or server_key.get_fingerprint().hex() != (expected and expected.decode() or ""):
-                channel.close()
-                client.close()
-                raise ValueError("远程主机 host key 与已信任指纹不一致（疑似中间人）")
+        # 本函数跑在线程池——协程须投回主 loop（call_soon_threadsafe），
+        # 在这里 create_task 会 RuntimeError（无 running loop）。
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(lambda: loop.create_task(self._reader(channel)))
+            loop.call_soon_threadsafe(lambda: loop.create_task(self._watchdog(channel)))
+        else:
+            # 测试环境无 loop（构造即同步用）：退化为无线程监听，帧缓冲仍可用。
+            self._mark_exited()
 
     async def _reader(self, channel: paramiko.Channel) -> None:
         """读协程：stdout/stderr 合流推帧（阻塞读放线程池，不堵 loop）。"""
@@ -330,8 +335,13 @@ def _new_sid(tenant_id: str, user_id: str) -> str:
 
 
 def open_session(tenant_id: str, user_id: str, spec: SshHostSpec, cols: int = 120, rows: int = 30,
-                 host_key_fingerprint: str | None = None) -> SshSession:
-    """新开远程 shell 会话（同步拨号，路由层跑线程池）；上限校验同 PTY。"""
+                 host_key_fingerprint: str | None = None,
+                 loop: asyncio.AbstractEventLoop | None = None) -> SshSession:
+    """新开远程 shell 会话（同步拨号，路由层跑线程池）；上限校验同 PTY。
+
+    loop：主事件循环——_open 在线程池里执行，读协程/看门狗要投回主 loop
+    （call_soon_threadsafe）。路由层在 async 上下文里
+    asyncio.get_running_loop() 取得后传入；缺省时尝试自取（测试同线程场景）。"""
     from workspace_terminal import max_sessions
 
     limit = max_sessions()
@@ -340,8 +350,13 @@ def open_session(tenant_id: str, user_id: str, spec: SshHostSpec, cols: int = 12
     live = [s for s in sessions_of(tenant_id, user_id) if not s.exited]
     if len(live) >= limit:
         raise ValueError(f"终端会话已达上限（{limit}）：请先关闭旧终端标签页")
+    if loop is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
     sid = _new_sid(tenant_id, user_id)
-    _sessions[sid] = SshSession(sid, spec, cols, rows, host_key_fingerprint)
+    _sessions[sid] = SshSession(sid, spec, cols, rows, host_key_fingerprint, loop)
     return _sessions[sid]
 
 
