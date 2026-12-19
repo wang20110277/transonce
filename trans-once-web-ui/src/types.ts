@@ -694,7 +694,7 @@ export type DevServerStatus = {
   logTail: string | null;
 };
 
-/** 终端会话信息（后端持有 PTY；视图可拆卸重接同一个活 shell）。 */
+/** 终端会话信息（后端持有 PTY/SSH channel；视图可拆卸重接同一个活 shell）。 */
 export type TerminalSessionInfo = {
   id: string;
   cwd: string;
@@ -703,6 +703,11 @@ export type TerminalSessionInfo = {
   state: "running" | "exited";
   exitCode: number | null;
   createdAt: number;
+  /** SSH 会话附加字段（本地 PTY 会话无此字段）。 */
+  kind?: "ssh";
+  hostId?: string;
+  hostName?: string;
+  error?: string | null;
 };
 
 /** 终端帧（长轮询协议）：snapshot 整屏回放 / output 增量 / exit 收尾。 */
@@ -710,3 +715,33 @@ export type TerminalFrame =
   | { type: "snapshot"; sequence: number; screen: string; truncated: boolean; info: TerminalSessionInfo }
   | { type: "output"; sequence: number; data: string }
   | { type: "exit"; sequence: number; info: TerminalSessionInfo | null };
+
+/** SSH 远程主机档案（凭证只回有无，永不回明文）。 */
+export type SshHost = {
+  id: string;
+  tenantId: string;
+  name: string;
+  hostname: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+  authType: "password" | "key" | "none";
+  hostKeyFingerprint: string | null;
+  lastProbeOk: boolean | null;
+  lastProbeAt: string | null;
+  lastProbeError: string | null;
+  createdAt: string | null;
+};
+
+/** SSH 主机创建/更新入参（凭证字段缺省=保留，空串=清除）。 */
+export type SshHostInput = {
+  name: string;
+  hostname: string;
+  port?: number;
+  username: string;
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  probe?: boolean;
+};

@@ -171,6 +171,26 @@ def codebase(r: dict) -> dict:
     }
 
 
+def ssh_host(r: dict) -> dict:
+    """SSH 主机档案（凭证只回掩码/有无，永不回明文——连接时服务端解密用）。"""
+    return {
+        "id": _s(r["id"]),
+        "tenantId": _s(r.get("tenant_id")),
+        "name": r["name"],
+        "hostname": r["hostname"],
+        "port": r.get("port") or 22,
+        "username": r["username"],
+        "hasPassword": bool(r.get("password_enc")),
+        "hasPrivateKey": bool(r.get("private_key_enc")),
+        "authType": "key" if r.get("private_key_enc") else ("password" if r.get("password_enc") else "none"),
+        "hostKeyFingerprint": r.get("host_key_fingerprint"),
+        "lastProbeOk": r.get("last_probe_ok"),
+        "lastProbeAt": _iso(r.get("last_probe_at")),
+        "lastProbeError": r.get("last_probe_error"),
+        "createdAt": _iso(r.get("created_at")),
+    }
+
+
 def environment(r: dict, reveal: bool = False) -> dict:
     return {
         "id": _s(r["id"]),

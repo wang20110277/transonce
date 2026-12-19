@@ -9,3 +9,5 @@ SQLAlchemy==2.0.50
 ldap3>=2.9,<3
 minio>=7.2,<8
 python-multipart>=0.0.34
+# 本地工作台 SSH 远程终端（paramiko 交互 shell；连接/凭证/host key 校验）。
+paramiko>=3.4,<4

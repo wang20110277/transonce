@@ -49,6 +49,10 @@ async def lifespan(app: FastAPI):
     import workspace_terminal
 
     await workspace_terminal.stop_all()
+    # SSH 远程会话：断开全部连接（幂等）。
+    import workspace_ssh
+
+    await workspace_ssh.stop_all()
 
 
 app = FastAPI(title="transonce", version="1.0.0", lifespan=lifespan)

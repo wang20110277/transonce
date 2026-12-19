@@ -526,6 +526,115 @@ def section_workspace(tenant_id: str, admin: dict, product_token: str) -> None:
         print("  · SMOKE_PROTOTYPE 未设置 — 原型生成节 SKIP")
 
 
+def section_workspace_ssh(tenant_id: str, admin: dict, product_token: str) -> None:
+    """本地工作台 SSH 远程一节：主机 CRUD + 会话帧协议（离线可达的部分）。
+
+    真实拨号需要一台 SSH 服务器；本节用「不可达地址」验证失败路径与
+    档案/会话 REST 契约：创建拒绝（探测失败 400）、probe=false 落库、
+    凭证不出现在响应、会话列表/关闭/越权 404 行为。SMOKE_SSH_HOST
+    （user@host[:port]）+ SMOKE_SSH_PASSWORD 时跑真实连接闭环。"""
+    print("\n[workspace-ssh]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    # 真实连接模式：SMOKE_SSH_HOST=user@host[:port]。
+    ssh_target = os.getenv("SMOKE_SSH_HOST")
+    if ssh_target:
+        host_part, _, port_part = ssh_target.partition(":")
+        username, _, hostname = host_part.partition("@")
+        password = os.getenv("SMOKE_SSH_PASSWORD") or ""
+        private_key = os.getenv("SMOKE_SSH_PRIVATE_KEY") or ""
+        body = {
+            "name": "smoke-ssh-live", "hostname": hostname, "port": int(port_part or 22),
+            "username": username or "root",
+        }
+        if password:
+            body["password"] = password
+        if private_key:
+            body["privateKey"] = private_key
+    else:
+        body = {
+            "name": "smoke-ssh-host", "hostname": "127.0.0.1", "port": 1,
+            "username": "smoke", "password": "definitely-wrong", "probe": False,
+        }
+
+    # 清理历史夹具（幂等）。
+    _, hosts = call("GET", f"{base}/workspace/ssh/hosts", token=admin_token)
+    for h in hosts:
+        if h.get("name") in ("smoke-ssh-host", "smoke-ssh-live"):
+            call("DELETE", f"{base}/workspace/ssh/hosts/{h['id']}", token=admin_token, expect=None)
+
+    if not ssh_target:
+        # 错凭证路径：开着 probe（默认）实测，连不上 → 400（消息含原因）。
+        status, err = call("POST", f"{base}/workspace/ssh/hosts", {**body, "probe": True},
+                           token=admin_token, expect=None)
+        check("create with wrong credential rejected", status == 400, f"status {status} {str(err)[:120]}")
+
+    status, host = call("POST", f"{base}/workspace/ssh/hosts", body, token=admin_token, expect=None)
+    check("host created", status == 200 and bool(host.get("id")), f"status {status} {str(host)[:160]}")
+    if status != 200:
+        print("  · SSH 主机创建失败 — 后续断言 SKIP")
+        return
+    host_id = host["id"]
+    check("host hides password", "password" not in host and host.get("hasPassword") is True)
+    check("host hides private key", "privateKey" not in host)
+    check("host reports auth type", host.get("authType") in ("password", "key"))
+
+    _, listed = call("GET", f"{base}/workspace/ssh/hosts", token=admin_token)
+    check("host listed", any(h["id"] == host_id for h in listed))
+
+    # 更新：改端口（凭证缺省 = 保留）。
+    _, updated = call("PUT", f"{base}/workspace/ssh/hosts/{host_id}",
+                      {"name": body["name"], "hostname": body["hostname"],
+                       "port": body["port"], "username": body["username"]},
+                      token=admin_token, expect=None)
+    check("host update keeps credential", updated.get("hasPassword") is (bool(body.get("password"))),
+          str(updated)[:160])
+
+    # 会话开在不通的主机上：400（消息含连接原因）。
+    if not ssh_target:
+        status, err = call("POST", f"{base}/workspace/ssh/sessions", {"hostId": host_id},
+                           token=admin_token, expect=None)
+        check("session open on unreachable host rejected", status == 400, f"status {status} {str(err)[:160]}")
+
+    # 越权：产品账号（另一成员）看不到这台主机的会话帧。
+    status, _ = call("GET", f"{base}/workspace/ssh/sessions/nonexistent/frames",
+                     token=product_token, expect=None)
+    check("foreign session frames exit-frame not 404", status == 200)
+
+    _, sessions = call("GET", f"{base}/workspace/ssh/sessions", token=admin_token)
+    check("ssh session list empty shape", isinstance(sessions.get("items"), list))
+
+    # 真实连接模式：开 shell → 输入命令 → 帧回显 → 关闭。
+    if ssh_target:
+        status, opened = call("POST", f"{base}/workspace/ssh/sessions", {"hostId": host_id, "cols": 100, "rows": 24},
+                              token=admin_token, expect=None)
+        check("live session opened", status == 200 and bool(opened.get("sessionId")),
+              f"status {status} {str(opened)[:200]}")
+        if status == 200 and opened.get("sessionId"):
+            sid = opened["sessionId"]
+            call("POST", f"{base}/workspace/ssh/sessions/{sid}/input",
+                 {"data": "echo smoke-ssh-marker\r"}, token=admin_token)
+            echo_seen = False
+            for _ in range(20):
+                _, res = call("GET", f"{base}/workspace/ssh/sessions/{sid}/frames?wait=1",
+                              token=admin_token, expect=None)
+                for f in (res.get("frames") or []):
+                    if "smoke-ssh-marker" in (f.get("data") or f.get("screen") or ""):
+                        echo_seen = True
+                if echo_seen:
+                    break
+            check("live session echo round-trip", echo_seen)
+            _, closed = call("POST", f"{base}/workspace/ssh/sessions/{sid}/close", {}, token=admin_token, expect=None)
+            check("live session closed", closed.get("ok") is True)
+            _, res = call("GET", f"{base}/workspace/ssh/sessions/{sid}/frames?wait=1", token=admin_token, expect=None)
+            check("exit frame after close", any(f.get("type") == "exit" for f in (res.get("frames") or [])))
+
+    call("DELETE", f"{base}/workspace/ssh/hosts/{host_id}", token=admin_token, expect=None)
+    _, hosts = call("GET", f"{base}/workspace/ssh/hosts", token=admin_token)
+    check("host deleted", all(h["id"] != host_id for h in hosts))
+
+
 def section_artifact_storage(tenant_id: str, admin: dict, product_token: str) -> None:
     """制品上传 → 下载 → checksum 比对 → 删除一节。
 
@@ -1524,6 +1633,7 @@ def main() -> int:
         return _summary()
     if only == "workspace":
         section_workspace(tenant_id, admin, product_token)
+        section_workspace_ssh(tenant_id, admin, product_token)
         return _summary()
     if only == "jenkins":
         section_jenkins_ci(tenant_id, admin, product_token)
@@ -1638,6 +1748,7 @@ def main() -> int:
     section_jenkins_ci(tenant_id, admin, product_token)
     section_integrations(tenant_id, admin, product_token)
     section_workspace(tenant_id, admin, product_token)
+    section_workspace_ssh(tenant_id, admin, product_token)
 
     print("\n[monitoring]")
     _, monitors = call("GET", f"/api/tenants/{tenant_id}/monitors", token=admin["token"])

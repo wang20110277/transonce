@@ -6,7 +6,7 @@ import type {
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
   WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus,
   JenkinsConnection, JenkinsJob, IntegrationsSummary, StorageEndpointView,
-  TerminalSessionInfo, TerminalFrame,
+  TerminalSessionInfo, TerminalFrame, SshHost, SshHostInput,
 } from "../types";
 
 const BASE = "/api";
@@ -390,6 +390,31 @@ export const api = {
       post<{ ok: true }>(`${T(tid)}/workspace/terminals/${encodeURIComponent(sid)}/resize`, { cols, rows }),
     terminalClose: (tid: string, sid: string) =>
       post<{ ok: boolean }>(`${T(tid)}/workspace/terminals/${encodeURIComponent(sid)}/close`, {}),
+    // SSH 远程（主机档案 + 远程交互终端）：帧语义与本地终端完全一致，
+    // 前端 TerminalView 经 mode="ssh" 复用同一渲染/轮询逻辑。
+    sshHosts: (tid: string) =>
+      get<SshHost[]>(`${T(tid)}/workspace/ssh/hosts`),
+    sshHostCreate: (tid: string, body: SshHostInput) =>
+      post<SshHost>(`${T(tid)}/workspace/ssh/hosts`, body),
+    sshHostUpdate: (tid: string, hostId: string, body: Partial<SshHostInput>) =>
+      put<SshHost>(`${T(tid)}/workspace/ssh/hosts/${hostId}`, body),
+    sshHostDelete: (tid: string, hostId: string) =>
+      del<{ ok: true }>(`${T(tid)}/workspace/ssh/hosts/${hostId}`),
+    sshHostProbe: (tid: string, hostId: string) =>
+      post<{ ok: boolean; fingerprint: string; keyType: string; banner: string | null }>(`${T(tid)}/workspace/ssh/hosts/${hostId}/probe`, {}),
+    sshSessionList: (tid: string) =>
+      get<{ items: TerminalSessionInfo[]; maxSessions: number }>(`${T(tid)}/workspace/ssh/sessions`),
+    sshSessionOpen: (tid: string, hostId: string, cols?: number, rows?: number) =>
+      post<{ sessionId: string; snapshot: TerminalFrame; info: TerminalSessionInfo }>(`${T(tid)}/workspace/ssh/sessions`, { hostId, cols, rows }),
+    sshSessionFrames: (tid: string, sid: string, opts?: { wait?: number; attach?: boolean }) =>
+      get<{ frames: TerminalFrame[]; info: TerminalSessionInfo | null }>(
+        `${T(tid)}/workspace/ssh/sessions/${encodeURIComponent(sid)}/frames?wait=${opts?.wait ?? 15}${opts?.attach ? "&attach=1" : ""}`),
+    sshSessionInput: (tid: string, sid: string, data: string) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/ssh/sessions/${encodeURIComponent(sid)}/input`, { data }),
+    sshSessionResize: (tid: string, sid: string, cols: number, rows: number) =>
+      post<{ ok: true }>(`${T(tid)}/workspace/ssh/sessions/${encodeURIComponent(sid)}/resize`, { cols, rows }),
+    sshSessionClose: (tid: string, sid: string) =>
+      post<{ ok: boolean }>(`${T(tid)}/workspace/ssh/sessions/${encodeURIComponent(sid)}/close`, {}),
   },
 
   pipelines: {

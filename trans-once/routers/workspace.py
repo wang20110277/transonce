@@ -15,13 +15,17 @@ from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
+import serializers
 import storage
 import workspace_dev
 import workspace_fs
 import workspace_git
 import workspace_publish
+import workspace_ssh
 import workspace_terminal
+from db import execute_returning, fetch_all, fetch_one
 from deps import get_current_user, load_tenant_context, log_activity
+from security import decrypt_secret, encrypt_secret
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}", tags=["workspace"])
 
@@ -703,3 +707,377 @@ async def terminal_close(
     if closed:
         log_activity(ctx, "workspace.terminal_closed", {"sessionId": sid})
     return {"ok": closed}
+
+
+# --- SSH 远程（本地工作台「SSH」页签——主机档案 + 远程交互终端） --------------
+#
+# 主机档案租户级共享（凭证加密入库、API 永不回明文）；终端会话与本地 PTY
+# 同构：后端持有 paramiko channel，前端复用 TerminalView（帧式长轮询），
+# 仅路由前缀不同（/workspace/ssh/…）。host key 首连 pin：新建/测试连接时
+# 由 probe 探测并落指纹，之后连接只接受该指纹（变更即拒绝）。
+
+
+def _own_ssh_session(session: "workspace_ssh.SshSession | None", tenant_id: str, user: dict) -> bool:
+    """会话存在且属于 (tenant, user)——id 前缀即归属，双重校验不越权。"""
+    return session is not None and session.id.startswith(f"{tenant_id}:{user['id']}")
+
+
+def _ssh_host_or_404(tenant_id: str, host_id: str) -> dict:
+    row = fetch_one("SELECT * FROM ssh_hosts WHERE id=%s AND tenant_id=%s", (host_id, tenant_id))
+    if not row:
+        raise HTTPException(404, "SSH 主机不存在")
+    return row
+
+
+def _ssh_spec_from_row(row: dict) -> workspace_ssh.SshHostSpec:
+    """档案行 → 连接参数（服务端解密；仅拨号瞬间存在于内存）。"""
+    return workspace_ssh.SshHostSpec(
+        host_id=str(row["id"]),
+        name=row["name"],
+        hostname=row["hostname"],
+        port=int(row.get("port") or 22),
+        username=row["username"],
+        password=decrypt_secret(row.get("password_enc")),
+        private_key=decrypt_secret(row.get("private_key_enc")),
+        passphrase=decrypt_secret(row.get("private_key_passphrase_enc")),
+    )
+
+
+def _ssh_credential_parts(body: dict) -> tuple[tuple[str | None, str | None, str | None], dict]:
+    """请求体凭证字段 → ((password, privateKey, passphrase), 加密列)。
+
+    凭证字段缺省 = 保留已存值；空串 = 清除；非空 = 替换（与集成配置页
+    clientSecret 的语义一致）。columns 里的 None 表示「请求没带」，
+    由调用方决定是落 NULL 还是回填库中旧值。"""
+    password = body.get("password")
+    private_key = body.get("privateKey")
+    passphrase = body.get("privateKeyPassphrase")
+    if password is not None and not str(password).strip():
+        password = ""
+    if private_key is not None and not str(private_key).strip():
+        private_key = ""
+    if passphrase is not None and not str(passphrase).strip():
+        passphrase = ""
+    columns = {
+        "password_enc": encrypt_secret(password) if password else None,
+        "private_key_enc": encrypt_secret(private_key) if private_key else None,
+        "private_key_passphrase_enc": encrypt_secret(passphrase) if passphrase else None,
+    }
+    return (password or None, private_key or None, passphrase or None), columns
+
+
+@router.get("/workspace/ssh/hosts")
+def ssh_hosts_list(
+    tenant_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """租户内 SSH 主机列表（凭证只回有无/掩码态）。"""
+    load_tenant_context(user, tenant_id)
+    rows = fetch_all("SELECT * FROM ssh_hosts WHERE tenant_id=%s ORDER BY created_at", (tenant_id,))
+    return [serializers.ssh_host(r) for r in rows]
+
+
+@router.post("/workspace/ssh/hosts")
+async def ssh_host_create(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """新建 SSH 主机档案（实测连接 + host key 首连 pin）。
+
+    probe=true（默认）：入库前先实测拨号+认证，失败直接 400（消息含
+    原因），避免档案列表里堆满连不通的死主机；成功则把 host key 指纹
+    pin 进档案（后续连接只接受该指纹）。probe=false 跳过（不推荐，
+    档案无指纹时开终端会被拒）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    name = (body.get("name") or "").strip()
+    hostname = (body.get("hostname") or "").strip()
+    username = (body.get("username") or "").strip()
+    try:
+        port = int(body.get("port") or 22)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "端口必须是整数")
+    try:
+        workspace_ssh.validate_host_spec(hostname, port, username)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    if not name:
+        raise HTTPException(400, "请输入主机名称")
+    (password, private_key, passphrase), columns = _ssh_credential_parts(body)
+    if not password and not private_key:
+        raise HTTPException(400, "请至少提供密码或私钥其中一种凭证")
+
+    spec = workspace_ssh.SshHostSpec(
+        host_id="pending", name=name, hostname=hostname, port=port,
+        username=username, password=password, private_key=private_key, passphrase=passphrase,
+    )
+    fingerprint: str | None = None
+    key_type: str | None = None
+    probe_ok = True
+    probe_error: str | None = None
+    if body.get("probe", True):
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(None, workspace_ssh.probe_host, spec)
+            fingerprint = result["fingerprint"]
+            key_type = result["keyType"]
+        except ValueError as exc:
+            probe_ok = False
+            probe_error = str(exc)
+            if not body.get("trusted"):
+                raise _bad_request(exc)
+
+    row = execute_returning(
+        """INSERT INTO ssh_hosts
+             (tenant_id, name, hostname, port, username, password_enc,
+              private_key_enc, private_key_passphrase_enc, host_key_fingerprint,
+              last_probe_ok, last_probe_at, last_probe_error, created_by)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), %s, %s)
+           RETURNING *""",
+        (
+            tenant_id, name, hostname, port, username,
+            columns["password_enc"], columns["private_key_enc"],
+            columns["private_key_passphrase_enc"], fingerprint,
+            probe_ok, probe_error, str(user["id"]),
+        ),
+    )
+    log_activity(ctx, "workspace.ssh_host_created", {"name": name, "hostname": hostname, "probeOk": probe_ok})
+    if not probe_ok:
+        raise _bad_request(ValueError(f"主机已保存但连接测试失败：{probe_error}"))
+    host = serializers.ssh_host(row)
+    host["probedKeyType"] = key_type
+    return host
+
+
+@router.put("/workspace/ssh/hosts/{host_id}")
+async def ssh_host_update(
+    tenant_id: str,
+    host_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """更新主机档案（凭证字段缺省=保留，空串=清除；地址/端口/名称可改）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    row = _ssh_host_or_404(tenant_id, host_id)
+
+    name = (body.get("name") or "").strip() or row["name"]
+    hostname = (body.get("hostname") or "").strip() or row["hostname"]
+    username = (body.get("username") or "").strip() or row["username"]
+    try:
+        port = int(body.get("port") or row.get("port") or 22)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "端口必须是整数")
+    try:
+        workspace_ssh.validate_host_spec(hostname, port, username)
+    except ValueError as exc:
+        raise _bad_request(exc)
+
+    (password, private_key, passphrase), columns = _ssh_credential_parts(body)
+    # 凭证语义：请求体没带该字段 = 沿用库里旧值；带空串 = 清除。
+    if password is None and "password" not in body:
+        columns["password_enc"] = row.get("password_enc")
+    if private_key is None and "privateKey" not in body:
+        columns["private_key_enc"] = row.get("private_key_enc")
+    if passphrase is None and "privateKeyPassphrase" not in body:
+        columns["private_key_passphrase_enc"] = row.get("private_key_passphrase_enc")
+    if not decrypt_secret(columns["password_enc"]) and not decrypt_secret(columns["private_key_enc"]):
+        raise HTTPException(400, "更新后主机将没有任何凭证：请保留或提供密码/私钥")
+
+    updated = execute_returning(
+        """UPDATE ssh_hosts
+           SET name=%s, hostname=%s, port=%s, username=%s,
+               password_enc=%s, private_key_enc=%s, private_key_passphrase_enc=%s
+           WHERE id=%s AND tenant_id=%s
+           RETURNING *""",
+        (
+            name, hostname, port, username,
+            columns["password_enc"], columns["private_key_enc"],
+            columns["private_key_passphrase_enc"], host_id, tenant_id,
+        ),
+    )
+    log_activity(ctx, "workspace.ssh_host_updated", {"hostId": host_id, "name": name})
+    return serializers.ssh_host(updated)
+
+
+@router.delete("/workspace/ssh/hosts/{host_id}")
+def ssh_host_delete(
+    tenant_id: str,
+    host_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """删除主机档案（不影响已建立的活会话——会话持解密后的参数）。"""
+    from db import execute
+
+    ctx = load_tenant_context(user, tenant_id)
+    _ssh_host_or_404(tenant_id, host_id)
+    execute("DELETE FROM ssh_hosts WHERE id=%s AND tenant_id=%s", (host_id, tenant_id))
+    log_activity(ctx, "workspace.ssh_host_deleted", {"hostId": host_id})
+    return {"ok": True}
+
+
+@router.post("/workspace/ssh/hosts/{host_id}/probe")
+async def ssh_host_probe(
+    tenant_id: str,
+    host_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """测试连接（实测拨号+认证）；结果写 last_probe_*，host key 未 pin 时顺带 pin。
+
+    host key 已 pin 且本次指纹不同 → 400（疑似中间人，不更新档案）；
+    远端合法换钥匙后由管理员删除主机重建。"""
+    from db import execute
+
+    ctx = load_tenant_context(user, tenant_id)
+    row = _ssh_host_or_404(tenant_id, host_id)
+    spec = _ssh_spec_from_row(row)
+    pinned = row.get("host_key_fingerprint")
+    try:
+        result = await asyncio.get_running_loop().run_in_executor(None, workspace_ssh.probe_host, spec)
+    except ValueError as exc:
+        execute(
+            "UPDATE ssh_hosts SET last_probe_ok=FALSE, last_probe_at=now(), last_probe_error=%s WHERE id=%s",
+            (str(exc), host_id),
+        )
+        raise _bad_request(exc)
+    if pinned and pinned != result["fingerprint"]:
+        message = "远程主机 host key 与已信任指纹不一致（疑似中间人或主机已更换），连接测试被拒绝"
+        execute(
+            "UPDATE ssh_hosts SET last_probe_ok=FALSE, last_probe_at=now(), last_probe_error=%s WHERE id=%s",
+            (message, host_id),
+        )
+        raise _bad_request(ValueError(message))
+    execute(
+        "UPDATE ssh_hosts SET last_probe_ok=TRUE, last_probe_at=now(), last_probe_error=NULL, host_key_fingerprint=%s WHERE id=%s",
+        (result["fingerprint"], host_id),
+    )
+    log_activity(ctx, "workspace.ssh_host_probed", {"hostId": host_id, "ok": True})
+    return {"ok": True, "fingerprint": result["fingerprint"], "keyType": result["keyType"], "banner": result.get("banner")}
+
+
+@router.get("/workspace/ssh/sessions")
+def ssh_sessions_list(
+    tenant_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """当前用户的 SSH 会话列表（tab 栏恢复用——重开页面能接回活连接）。"""
+    load_tenant_context(user, tenant_id)
+    items = [s.info() for s in workspace_ssh.sessions_of(tenant_id, str(user["id"]))]
+    return {"items": items, "maxSessions": workspace_terminal.max_sessions()}
+
+
+@router.post("/workspace/ssh/sessions")
+async def ssh_session_open(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """连接 SSH 主机开交互 shell（paramiko channel），返回首屏快照 + 会话信息。
+
+    拨号在线程池跑（CONNECT_TIMEOUT 内失败即 400，不挂死路由）；host key
+    校验按档案里 pin 的指纹执行（未 pin = 拒绝，先在主机列表完成信任）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    host_id = (body.get("hostId") or "").strip()
+    if not host_id:
+        raise HTTPException(400, "hostId 为必填")
+    row = _ssh_host_or_404(tenant_id, host_id)
+    spec = _ssh_spec_from_row(row)
+    if not spec.password and not spec.private_key:
+        raise HTTPException(400, "该主机未存凭证，请先编辑补上密码或私钥")
+    if not row.get("host_key_fingerprint"):
+        raise HTTPException(400, "该主机尚未信任 host key：请先在主机列表「测试连接」")
+    try:
+        cols = max(2, min(int(body.get("cols") or 120), 500))
+        rows = max(1, min(int(body.get("rows") or 30), 200))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "cols/rows 必须是整数")
+    fingerprint = row.get("host_key_fingerprint")
+    loop = asyncio.get_running_loop()
+
+    def _connect():
+        return workspace_ssh.open_session(
+            tenant_id, str(ctx.user["id"]), spec, cols, rows,
+            host_key_fingerprint=fingerprint,
+        )
+
+    try:
+        session = await loop.run_in_executor(None, _connect)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.ssh_session_opened", {"hostId": host_id, "sessionId": session.id})
+    return {"sessionId": session.id, "snapshot": session.snapshot(), "info": session.info()}
+
+
+@router.get("/workspace/ssh/sessions/{sid}/frames")
+async def ssh_frames(
+    tenant_id: str,
+    sid: str,
+    wait: float = Query(default=15, ge=0, le=30),
+    attach: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    """SSH 帧长轮询（语义与本地终端 frames 完全一致）。"""
+    load_tenant_context(user, tenant_id)
+    session = workspace_ssh.get(sid)
+    if not _own_ssh_session(session, tenant_id, user):
+        return {"frames": [{"type": "exit", "sequence": 0, "info": {"id": sid, "state": "exited", "exitCode": None}}], "info": None}
+    frames: list[dict] = []
+    if attach:
+        frames.append(session.snapshot())
+        if session.pending_count() > 0:
+            frames.extend(await session.frames(0))
+            return {"frames": frames, "info": session.info()}
+    frames.extend(await session.frames(wait))
+    return {"frames": frames, "info": session.info()}
+
+
+@router.post("/workspace/ssh/sessions/{sid}/input")
+def ssh_input(
+    tenant_id: str,
+    sid: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    session = workspace_ssh.get(sid)
+    if _own_ssh_session(session, tenant_id, user):
+        data = body.get("data")
+        if isinstance(data, str):
+            session.write(data)
+    return {"ok": True}
+
+
+@router.post("/workspace/ssh/sessions/{sid}/resize")
+def ssh_resize(
+    tenant_id: str,
+    sid: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    session = workspace_ssh.get(sid)
+    if _own_ssh_session(session, tenant_id, user):
+        try:
+            cols = int(body.get("cols") or 0)
+            rows = int(body.get("rows") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False}
+        if 2 <= cols <= 500 and 1 <= rows <= 200:
+            session.resize(cols, rows)
+    return {"ok": True}
+
+
+@router.post("/workspace/ssh/sessions/{sid}/close")
+async def ssh_session_close(
+    tenant_id: str,
+    sid: str,
+    user: dict = Depends(get_current_user),
+):
+    """断开 SSH 会话（关 tab 即断连接；shell 生命周期归本连接）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    session = workspace_ssh.get(sid)
+    if not _own_ssh_session(session, tenant_id, user):
+        return {"ok": False}
+    closed = await workspace_ssh.close_session(sid)
+    if closed:
+        log_activity(ctx, "workspace.ssh_session_closed", {"sessionId": sid})
+    return {"ok": closed}
+

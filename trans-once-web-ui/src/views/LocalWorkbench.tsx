@@ -3,7 +3,7 @@
 // 「本地」= 平台服务器本机工作区；远程 DevOps 外壳不在此渲染，
 // 通过 onNavigate / onExit 跳回远程视图。
 import { useEffect, useMemo, useState } from "react";
-import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye, Upload, Loader2, FolderKanban, ChevronRight, ChevronDown, FolderOpen, ChevronUp, Home, FolderPlus, Trash2, Files, GitBranch, PanelLeftClose, PanelLeftOpen, SquareTerminal } from "lucide-react";
+import { Rocket, ArrowLeft, Plus, MessageSquare, Monitor, FileCode2, Eye, Upload, Loader2, FolderKanban, ChevronRight, ChevronDown, FolderOpen, ChevronUp, Home, FolderPlus, Trash2, Files, GitBranch, PanelLeftClose, PanelLeftOpen, SquareTerminal, Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Modal } from "../components/TeamSelect";
 import { ChatPanel } from "../components/chat/ChatPanel";
@@ -13,6 +13,7 @@ import { DiffView, type DiffTarget } from "../components/workbench/DiffView";
 import { Editor } from "../components/workbench/Editor";
 import { Preview } from "../components/workbench/Preview";
 import { TerminalPanel } from "../components/workbench/TerminalPanel";
+import { SshPanel } from "../components/workbench/SshPanel";
 import { api } from "../services/api";
 import { type ViewId } from "../lib/nav";
 import { useSession } from "../lib/session";
@@ -32,7 +33,7 @@ export function LocalWorkbench({
   const tid = tenant?.tenant.id ?? null;
   const session = useChatSession(tid);
   const { conversations, activeId, agent, newConversation, openConversation, refreshConversations, removeConversation, workdir, setWorkdir } = session;
-  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal">("editor");
+  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal" | "ssh">("editor");
   // diff 页签目标：单提交文件 diff 或 两提交间比较（Git 面板触发）。
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   // 文件树「历史」按钮 → GitPanel 打开文件提交历史（一次性请求）。
@@ -490,6 +491,13 @@ export function LocalWorkbench({
             >
               <SquareTerminal className="w-3.5 h-3.5" /> 终端
             </button>
+            <button
+              onClick={() => setTab("ssh")}
+              title="SSH 远程终端（连接租户内登记的远程主机）"
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "ssh" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            >
+              <Server className="w-3.5 h-3.5" /> SSH
+            </button>
           </div>
           <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠工作台（对话区占满窗口）" onClick={collapseStudio}>
             <PanelLeftClose className="w-4 h-4 rotate-180" />
@@ -606,6 +614,9 @@ export function LocalWorkbench({
               shell 照活；切回 attach 快照回放）。多会话标签由 TerminalPanel
               内部管理——同一用户可并列多个活 shell，各自独立切/关。 */}
           <TerminalPanel hidden={tab !== "terminal"} tid={tid ?? ""} root={workdir || ""} visible={tab === "terminal"} />
+          {/* SSH 远程区同构：主机列表 + 远程会话多开；visible 由 tab 控制
+              （隐藏时连接照活、轮询停）。 */}
+          <SshPanel hidden={tab !== "ssh"} tid={tid ?? ""} visible={tab === "ssh"} />
           <Preview hidden={tab !== "preview"} tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
         </div>
       </section>

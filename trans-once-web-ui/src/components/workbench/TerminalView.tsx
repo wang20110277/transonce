@@ -24,11 +24,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../services/api";
 import type { TerminalFrame } from "../../types";
 
-export function TerminalView({ tid, sid, visible, hidden = false, onClose }: {
+export function TerminalView({ tid, sid, visible, hidden = false, mode = "local", onClose }: {
   /** 列表里的 key。项目未安装 @types/react，自定义组件要在 props 里声明才能通过 tsc（同 common.tsx 的 Pill）。 */
   key?: string;
   tid: string;
   sid: string;
+  /** 会话形态：local = 后端 PTY（默认）；ssh = paramiko 远程 shell。
+      只影响 API 前缀（terminals/* vs ssh/sessions/*），帧协议与渲染完全一致。 */
+  mode?: "local" | "ssh";
   /** 是否当前活跃（轮询门闸 + 聚焦）。 */
   visible: boolean;
   /** keep-alive 隐藏（tab 切走）：xterm DOM 保留，轮询由 visible 门闸。 */
@@ -42,6 +45,18 @@ export function TerminalView({ tid, sid, visible, hidden = false, onClose }: {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const exited = phase === "exited";
+  // API 面：按 mode 选 terminal*/ssh* 两套方法（帧语义同构）。
+  const io = mode === "ssh"
+    ? {
+      frames: api.workspace.sshSessionFrames,
+      input: api.workspace.sshSessionInput,
+      resize: api.workspace.sshSessionResize,
+    }
+    : {
+      frames: api.workspace.terminalFrames,
+      input: api.workspace.terminalInput,
+      resize: api.workspace.terminalResize,
+    };
 
   // --- xterm 模拟器（绑定会话 id；换会话 = 换模拟器） ------------------------
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -117,17 +132,19 @@ export function TerminalView({ tid, sid, visible, hidden = false, onClose }: {
     const generation = termGenerationRef.current + 1;
     termGenerationRef.current = generation;
     setTermGeneration(generation);
-    // 键击 → 后端 PTY。
+    // 键击 → 后端（PTY 写 / SSH channel send）。
+    const ioRef = { input: io.input };
     const onData = xterm.onData((data) => {
-      if (phaseRef.current === "running") void api.workspace.terminalInput(tidRef.current, sid, data).catch(() => {});
+      if (phaseRef.current === "running") void ioRef.input(tidRef.current, sid, data).catch(() => {});
     });
-    // 尺寸自适应 → 透传 TIOCSWINSZ。
+    // 尺寸自适应 → 透传（TIOCSWINSZ / channel resize_pty）。
+    const resizeRef = { resize: io.resize };
     const observer = new ResizeObserver(() => {
       if (!visibleRef.current) return;
       try {
         fit.fit();
         const { cols, rows } = xterm;
-        void api.workspace.terminalResize(tidRef.current, sid, cols, rows).catch(() => {});
+        void resizeRef.resize(tidRef.current, sid, cols, rows).catch(() => {});
       } catch {
         /* display:none 时 fit 抛错，忽略 */
       }
@@ -188,7 +205,7 @@ export function TerminalView({ tid, sid, visible, hidden = false, onClose }: {
           return;
         }
         try {
-          const res = await api.workspace.terminalFrames(tidRef.current, sid, {
+          const res = await io.frames(tidRef.current, sid, {
             wait: attach ? 1 : 15,
             attach,
           });
