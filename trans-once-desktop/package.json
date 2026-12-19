@@ -2,6 +2,7 @@
   "name": "trans-once-desktop",
   "private": true,
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "description": "TransOnce 桌面客户端（Electron 壳：加载 trans-once-web-ui 构建产物，代理 /api 与 /asr 到本地后端）",
   "main": "electron/main.js",
   "scripts": {

@@ -228,3 +228,8 @@ npm run build
 已完成：多租户与 RBAC、个人 Agent、会议提取、需求设计与拆解、任务执行、代码/测试/制品、流水线、部署闸门、环境密钥、监控告警、告警通知（钉钉 / 企微 / 飞书群机器人）、审计时间线、GitLab 代码管理与权限申请审批、微软 / 通用 OIDC 登录与登录方式开关、个人设置、transcode（ACP）默认 Agent 运行时、MinIO 制品仓（上传 / 预签名下载 / 追溯 / 对象清理）、前端全量接入真实 API。
 
 后续可扩展：GitLab 权限代发（审批通过后以令牌调用 Members API 直接开通）、真实 Git/CI 执行器、WebSocket 流式 Agent 输出、研发工作台（文件树 / Git / 终端）、Jenkins CI/CD 接入（见 docs/roadmap.md）、KMS/Vault、租户级配额与账单、生产发布审批流（当前为权限闸门 + 人工操作）。
+
+## License
+
+[Apache License 2.0](./LICENSE) — Copyright 2026 TransOnce contributors
+
