@@ -7,6 +7,10 @@ import { api } from "../services/api";
 import { useSession } from "./session";
 import { refreshWorkspace, useWorkspace } from "./store";
 import type { Agent, ChatMessage, Conversation } from "../types";
+import type { ChatRunStatus } from "../services/chat-run";
+
+// 异步长任务（无超时）轮询间隔：10s 一拉，进展事件实时进对话流。
+const CHAT_RUN_POLL_MS = 10_000;
 
 export function useChatSession(tid: string | null, projectId: string | null = null) {
   const detail = useWorkspace((s) => s.detail);
@@ -18,6 +22,9 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
   const [loading, setLoading] = useState(false);
   const [context, setContext] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 异步长任务：进行中 run 的进展事件（渲染成对话流尾部的进展卡）。
+  const [runProgress, setRunProgress] = useState<ChatRunStatus["run"] | null>(null);
+  const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const agent: Agent | undefined = detail?.myAgent ?? detail?.agents.find((a) => a.ownerUserId === user?.id);
 
@@ -77,24 +84,74 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
     try {
       if (activeId) {
         const res = await api.chat.send(tid, activeId, content, ctx, confirm);
-        setMessages((m) => [...m.filter((x) => x !== optimistic), res.userMessage, res.assistantMessage]);
+        if (res.run && !res.assistantMessage) {
+          // 长任务：后台无超时执行，进入轮询模式（loading 保持，可停止）。
+          setMessages((m) => [...m.filter((x) => x !== optimistic), res.userMessage]);
+          startRunPolling(res.run.id);
+        } else {
+          setMessages((m) => [...m.filter((x) => x !== optimistic), res.userMessage, res.assistantMessage!]);
+        }
       } else {
         // 草稿首条消息：合并当前草稿 context（含 workdir）再落库。
         const draftCtx = { ...(ctx ?? {}), ...(draftWorkdir.current ? { workdir: draftWorkdir.current } : {}) };
         const res = await api.chat.quick(tid, content, draftCtx, { projectId: draftProjectId.current ?? undefined, confirm });
         setActiveId(res.conversation.id);
-        setMessages([res.userMessage, res.assistantMessage]);
-        await refreshConversations();
+        if (res.run && !res.assistantMessage) {
+          setMessages([res.userMessage]);
+          await refreshConversations();
+          startRunPolling(res.run.id);
+        } else {
+          setMessages([res.userMessage, res.assistantMessage!]);
+          await refreshConversations();
+        }
       }
       // Actions mutate platform state; refresh the workspace so screens stay in sync.
-      await refreshWorkspace();
+      if (!runProgress) await refreshWorkspace();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setMessages((m) => m.filter((x) => x !== optimistic));
     } finally {
-      setLoading(false);
+      // 异步任务未结束时 loading 继续保持（轮询在跑）；同步路径正常复位。
+      if (!pollTimer.current) setLoading(false);
     }
   }
+
+  /** 启动长任务轮询：10s 一拉，进展事件实时展示；结束把 assistant 回复落进对话。 */
+  function startRunPolling(runId: string) {
+    stopRunPolling();
+    setRunProgress({ id: runId, status: "running", taskType: "chat", events: [], input: "", startedAt: new Date().toISOString() });
+    const tick = async () => {
+      if (!tid) return;
+      try {
+        const status = await api.chat.runStatus(tid, runId);
+        setRunProgress((prev) => (prev ? { ...status.run, events: status.run.events ?? [] } : status.run));
+        if (status.run.status !== "running") {
+          // 任务结束：后端已把 assistant 消息写回会话，重拉消息列表即最终态。
+          stopRunPolling();
+          setRunProgress(null);
+          if (status.run.status === "failed") {
+            setError(status.run.error || "任务执行失败");
+          }
+          setLoading(false);
+          await refreshWorkspace();
+          if (activeId) await loadMessages(activeId, undefined);
+        }
+      } catch {
+        // 单次轮询失败（网络抖动）静默重试，下个 tick 继续。
+      }
+    };
+    void tick(); // 立即拉一次，再进周期。
+    pollTimer.current = setInterval(tick, CHAT_RUN_POLL_MS);
+  }
+
+  function stopRunPolling() {
+    if (pollTimer.current) {
+      clearInterval(pollTimer.current);
+      pollTimer.current = null;
+    }
+  }
+
+  useEffect(() => stopRunPolling, []); // 卸载时停轮询
 
   async function removeConversation(cid: string) {
     if (!tid || !window.confirm("删除这条对话？")) return;
@@ -109,6 +166,17 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
 
   function cancel() {
     if (tid && activeId) api.chat.cancel(tid, activeId).catch(() => {});
+  }
+
+  // 取消长任务：后端停 ACP 会话，本地也停轮询并复位 loading（终态由下次轮询前手动拉取）。
+  async function cancelRun() {
+    if (tid && activeId) {
+      try { await api.chat.cancel(tid, activeId); } catch { /* ignore */ }
+    }
+    stopRunPolling();
+    setLoading(false);
+    setRunProgress(null);
+    if (tid && activeId) await loadMessages(activeId, undefined);
   }
 
   async function openConversation(c: Conversation) {
@@ -140,7 +208,8 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
     conversations, activeId, messages, agent,
     input, setInput, loading,
     context, setContext, error,
-    openConversation, newConversation, send, removeConversation, cancel, refreshConversations,
+    runProgress,
+    openConversation, newConversation, send, removeConversation, cancel, cancelRun, refreshConversations,
     setConversations, workdir, setWorkdir,
   };
 }

@@ -1,6 +1,7 @@
 """Agent orchestration: turns chat intents into real, persisted pipeline work."""
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1500,7 +1501,8 @@ def _persist_message(conversation: dict, reply: str, intent: str, result: dict) 
 
 
 def handle_chat(
-    ctx: TenantContext, conversation: dict, message: str, confirm: bool = False
+    ctx: TenantContext, conversation: dict, message: str, confirm: bool = False,
+    timeout_s: float | None = None, on_update=None,
 ) -> dict:
     context = conversation.get("context") or {}
     pending = context.get("pendingAction") or {}
@@ -1773,7 +1775,10 @@ def handle_chat(
             workdir = str(context.get("workdir") or "") or None
             before = _chat_git_snapshot(ctx, workdir)
             with acp_agent.cancel_scope(f"chat:{conversation['id']}"):
-                reply = agents.chat_reply(message, agent, list(reversed(history)), cwd=workdir)
+                reply = agents.chat_reply(
+                    message, agent, list(reversed(history)), cwd=workdir,
+                    timeout_s=(0 if timeout_s is None else timeout_s), on_update=on_update,
+                )
             after = _chat_git_snapshot(ctx, workdir)
             changed = _chat_git_diff_entries(before, after)
             result = {"kind": "chat", "changedFiles": changed}
@@ -1798,3 +1803,140 @@ def handle_chat(
             (Json(context), conversation["id"]),
         )
     return _persist_message(conversation, reply, intent, result or {})
+
+
+# --- 长任务异步 chat：无超时 + 可轮询进展 --------------------------------
+#
+# 同步路径（handle_chat）对大任务有 180s/600s 墙：ACP 请求在墙点被杀，
+# Agent 已写的文件落盘但回复丢失（用户看到的是「超时」而非成果）。
+# 异步路径把整轮 handle_chat 搬进后台线程：
+#   - agent_runs(status='running', task_type='chat') 一行即任务句柄；
+#   - ACP session/update（agent_message_chunk / tool_call / tool_call_update）
+#     经 on_update 节流落盘到 run.events，前端 10s 轮询看到实时进展；
+#   - 结束时把 assistant 消息写回 conversations/messages，轮询接口返回
+#     assistantMessage 后轮询停止，对话窗口回到普通聊天形态。
+
+def _chat_progress_event(update: dict) -> dict | None:
+    """把 ACP session/update 压缩成一行人类可读的进展事件。
+    事件形态（transcode 0.35 forwardEvent）：
+    - tool_call: {toolCallId, name, title, kind, status:'pending', rawInput}
+    - tool_call_update: {toolCallId, status: 'completed'|'failed', name, content}
+    - agent_message_chunk: {content:{type:'text', text}}
+    """
+    kind = update.get("sessionUpdate")
+    if kind == "agent_message_chunk":
+        content = update.get("content") or {}
+        text = str(content.get("text") or "").strip()
+        if not text:
+            return None
+        return {"at": _now(), "message": f"回复中：{text[:120]}"}
+    if kind == "tool_call":
+        title = update.get("title") or update.get("name") or "工具"
+        obj = str(update.get("rawInput") or "")[:80]
+        return {"at": _now(), "message": f"执行 {title}{('：' + obj) if obj else ''}"}
+    if kind == "tool_call_update":
+        status = update.get("status")
+        if status == "completed":
+            return {"at": _now(), "message": f"完成 {update.get('name') or '工具'}"}
+        if status == "failed":
+            return {"at": _now(), "message": f"失败 {update.get('name') or '工具'}"}
+        return None
+    if kind == "agent_thought_chunk":
+        return None  # 思考流太唠叨，不落盘
+    return None
+
+
+_chat_async_registry: dict[str, dict] = {}
+_chat_async_lock = threading.Lock()
+
+
+def _append_chat_progress(run_id: str, message: str) -> None:
+    """进展落盘（节流：同内容 1s 内只写一次）。"""
+    with _chat_async_lock:
+        entry = _chat_async_registry.get(run_id)
+        if entry is None:
+            entry = {"last": None, "at": 0.0}
+            _chat_async_registry[run_id] = entry
+        now = time.monotonic()
+        if entry["last"] == message and now - entry["at"] < 1.0:
+            return
+        entry["last"] = message
+        entry["at"] = now
+    db.execute(
+        """UPDATE agent_runs
+           SET events = events || %s::jsonb
+           WHERE id=%s AND status='running'""",
+        (Json([{"at": _now(), "message": message}]), run_id),
+    )
+
+
+def start_chat_async(
+    ctx: TenantContext, conversation: dict, message: str, confirm: bool = False
+) -> dict:
+    """后台线程跑一轮对话：无超时，进展可轮询。返回初始 run 行。"""
+    run = db.execute_returning(
+        """INSERT INTO agent_runs
+           (tenant_id, agent_id, task_type, status, input, events, created_by)
+           VALUES (%s, %s, 'chat', 'running', %s, %s, %s) RETURNING *""",
+        (
+            ctx.tenant["id"], None, message[:20000],
+            Json([{ "at": _now(), "message": "任务已接收，开始执行（无超时，可随时停止）",
+                    "conversationId": str(conversation["id"])}]),
+            ctx.user["id"],
+        ),
+    )
+    run_id = str(run["id"])
+    conversation_id = str(conversation["id"])
+
+    def _on_update(update: dict) -> None:
+        ev = _chat_progress_event(update)
+        if ev:
+            _append_chat_progress(run_id, ev["message"])
+
+    def _worker() -> None:
+        try:
+            # 线程内不共享请求上下文：TenantContext 是纯数据对象，直接复用。
+            with acp_agent.cancel_scope(f"chat:{conversation_id}"):
+                final = handle_chat(
+                    ctx, conversation, message, confirm,
+                    timeout_s=0, on_update=_on_update,
+                )
+            db.execute(
+                """UPDATE agent_runs SET status='succeeded', output=%s,
+                   events=events || %s::jsonb, ended_at=now() WHERE id=%s""",
+                (
+                    str(final.get("content") or "")[:30000],
+                    Json([{ "at": _now(), "message": "任务完成，回复已写入对话"}]),
+                    run_id,
+                ),
+            )
+        except acp_agent.AgentCancelled:
+            db.execute(
+                """UPDATE agent_runs SET status='cancelled', error='用户停止',
+                   events=events || %s::jsonb, ended_at=now() WHERE id=%s""",
+                (Json([{ "at": _now(), "message": "已停止"}]), run_id),
+            )
+        except Exception as exc:  # noqa: BLE001 — 后台线程必须自己吃掉异常
+            db.execute(
+                """UPDATE agent_runs SET status='failed', error=%s,
+                   events=events || %s::jsonb, ended_at=now() WHERE id=%s""",
+                (
+                    str(exc)[:2000],
+                    Json([{ "at": _now(), "message": f"执行失败：{str(exc)[:200]}"}]),
+                    run_id,
+                ),
+            )
+        finally:
+            with _chat_async_lock:
+                _chat_async_registry.pop(run_id, None)
+
+    threading.Thread(target=_worker, name=f"chat-async-{run_id[:8]}", daemon=True).start()
+    return run
+
+
+def get_chat_run(ctx: TenantContext, run_id: str) -> dict | None:
+    row = db.fetch_one(
+        "SELECT * FROM agent_runs WHERE id=%s AND tenant_id=%s",
+        (run_id, ctx.tenant["id"]),
+    )
+    return row

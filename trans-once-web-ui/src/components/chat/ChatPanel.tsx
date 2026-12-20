@@ -27,7 +27,7 @@ export function ChatPanel({
 }) {
   const {
     messages, input, setInput, loading, context, setContext, error,
-    activeId, send, cancel,
+    activeId, send, cancel, cancelRun, runProgress,
   } = session;
   const endRef = useRef<HTMLDivElement>(null);
   // 需求选择卡片：只对最后一条 picker 消息生效（历史消息的选择器已消费）。
@@ -170,8 +170,20 @@ export function ChatPanel({
           {loading && (
             <div className="flex gap-2">
               <div className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center shrink-0"><Bot className="w-3.5 h-3.5" /></div>
-              <div className="rounded-2xl rounded-bl-sm bg-muted/60 px-3 py-2 text-sm flex items-center gap-2">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" /> Agent 正在执行…
+              <div className="rounded-2xl rounded-bl-sm bg-muted/60 px-3 py-2 text-sm space-y-1.5 max-w-[85%]">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  {runProgress ? "长任务执行中（无超时，可随时停止）…" : "Agent 正在执行…"}
+                </div>
+                {runProgress?.events && runProgress.events.length > 0 && (
+                  <div className="space-y-0.5">
+                    {runProgress.events.slice(-5).map((e, i) => (
+                      <p key={i} className="text-[11px] text-muted-foreground truncate">
+                        · {e.message}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -198,7 +210,7 @@ export function ChatPanel({
               size="icon"
               className="h-9 w-9 rounded-xl shrink-0"
               title="停止生成"
-              onClick={cancel}
+              onClick={() => (runProgress ? void cancelRun() : cancel())}
             >
               <Square className="w-4 h-4" />
             </Button>

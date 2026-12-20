@@ -132,7 +132,7 @@ class _AcpConn:
         method: str,
         params: dict | None = None,
         on_update=None,
-        timeout_s: float = 180.0,
+        timeout_s: float | None = 180.0,
     ) -> dict:
         """Send a JSON-RPC request and pump stdout until its response arrives.
 
@@ -150,14 +150,16 @@ class _AcpConn:
         sel = selectors.DefaultSelector()
         sel.register(self.proc.stdout, selectors.EVENT_READ, "out")
         sel.register(self.proc.stderr, selectors.EVENT_READ, "err")
-        deadline = time.monotonic() + timeout_s
+        # timeout_s=None → 无限等待（异步长任务模式，进展靠 on_update 外化）。
+        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
 
         try:
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"ACP request '{method}' timed out after {timeout_s:.0f}s")
-                for key, _ in sel.select(timeout=min(remaining, 0.5)):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"ACP request '{method}' timed out after {timeout_s:.0f}s")
+                for key, _ in sel.select(timeout=0.5):
                     stream = key.fileobj
                     if key.data == "out":
                         line = stream.readline()
@@ -250,8 +252,9 @@ def run_acp_text(
     user_prompt: str,
     model: str | None = None,
     cwd: str | None = None,
-    timeout_s: float = 180.0,
+    timeout_s: float | None = 180.0,
     env: dict[str, str] | None = None,
+    on_update=None,
 ) -> str:
     """One-shot: run a prompt through `transcode acp` and return the final text.
 
@@ -259,6 +262,9 @@ def run_acp_text(
     prompt text (text mode) or via the workspace contract file that the
     caller writes before spawning (agentic mode — transcode loads
     AGENTS.md/CLAUDE.md from its cwd into its system prompt).
+    timeout_s=None → 无限等待；on_update 会收到 ACP session/update 原始
+    事件（agent_message_chunk / tool_call / tool_call_update 等），供上层
+    外化长任务进展。
     """
     bin_path, extra_dir = resolve_transcode_cli()
     if not bin_path:
@@ -273,11 +279,13 @@ def run_acp_text(
     pieces: list[str] = []
     key = _cancel_key.get()
 
-    def on_update(update: dict) -> None:
+    def _on_update(update: dict) -> None:
         if update.get("sessionUpdate") == "agent_message_chunk":
             content = update.get("content") or {}
             if content.get("type") == "text" and content.get("text"):
                 pieces.append(content["text"])
+        if on_update is not None:
+            on_update(update)
 
     try:
         conn.request(
@@ -304,7 +312,7 @@ def run_acp_text(
         prompt_result = conn.request(
             "session/prompt",
             {"sessionId": session_id, "prompt": [{"type": "text", "text": user_prompt}]},
-            on_update=on_update,
+            on_update=_on_update,
             timeout_s=timeout_s,
         )
         if (prompt_result or {}).get("stopReason") == "cancelled":

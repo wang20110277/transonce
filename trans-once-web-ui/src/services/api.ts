@@ -592,14 +592,17 @@ export const api = {
     createConversation: (tid: string, opts?: { projectId?: string; title?: string; context?: Record<string, unknown> }) =>
       post<Conversation>(`${T(tid)}/conversations`, { projectId: opts?.projectId, title: opts?.title, context: opts?.context }),
     messages: (tid: string, cid: string) => get<import("../types").ChatMessage[]>(`${T(tid)}/conversations/${cid}/messages`),
-    send: (tid: string, cid: string, content: string, context?: Record<string, unknown>, confirm = false) =>
-      post<{ userMessage: import("../types").ChatMessage; assistantMessage: import("../types").ChatMessage }>(
-        `${T(tid)}/conversations/${cid}/messages`, { content, context, confirm },
+    send: (tid: string, cid: string, content: string, context?: Record<string, unknown>, confirm = false, opts?: { async?: boolean; sync?: boolean }) =>
+      post<import("./chat-run").ChatSendResult>(
+        `${T(tid)}/conversations/${cid}/messages`, { content, context, confirm, async: opts?.async, sync: opts?.sync },
       ),
-    quick: (tid: string, content: string, context?: Record<string, unknown>, opts?: { conversationId?: string; projectId?: string; confirm?: boolean }) =>
-      post<{ conversation: Conversation; userMessage: import("../types").ChatMessage; assistantMessage: import("../types").ChatMessage }>(
-        `${T(tid)}/chat`, { content, context, conversationId: opts?.conversationId, projectId: opts?.projectId, confirm: opts?.confirm },
+    quick: (tid: string, content: string, context?: Record<string, unknown>, opts?: { conversationId?: string; projectId?: string; confirm?: boolean; async?: boolean; sync?: boolean }) =>
+      post<import("./chat-run").ChatQuickResult>(
+        `${T(tid)}/chat`, { content, context, conversationId: opts?.conversationId, projectId: opts?.projectId, confirm: opts?.confirm, async: opts?.async, sync: opts?.sync },
       ),
+    // 轮询异步 chat 任务（长任务模式）：running 返回 events 进展，结束返回 assistantMessage。
+    runStatus: (tid: string, runId: string) =>
+      get<import("./chat-run").ChatRunStatus>(`${T(tid)}/chat-runs/${runId}`),
     remove: (tid: string, cid: string) => del<{ ok: true }>(`${T(tid)}/conversations/${cid}`),
     updateConversation: (tid: string, cid: string, body: { title?: string; context?: Record<string, unknown> }) =>
       patch<Conversation>(`${T(tid)}/conversations/${cid}`, body),

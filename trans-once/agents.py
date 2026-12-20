@@ -158,6 +158,8 @@ def run_agent_text(
     json_only: bool = True,
     model: str | None = None,
     cwd: str | None = None,
+    timeout_s: float | None = None,
+    on_update=None,
 ) -> str:
     p = get_provider(provider)
     mode = _resolve_agentic(agentic)
@@ -185,6 +187,15 @@ def run_agent_text(
         timeout_ms = AGENT_TIMEOUT_MS
         disallowed = AGENT_CLI_DISALLOWED_TOOLS
     cwd = run_dir
+    # timeout_s 约定：None = 未指定 → 用 .env 配置；0 = 无限等待（长任务异步
+    # 模式）。用哨兵 0 而非 None 区分，避免与「未指定」语义撞车。
+    acp_timeout: float | None
+    if timeout_s == 0:
+        acp_timeout = None
+    elif timeout_s is not None:
+        acp_timeout = timeout_s
+    else:
+        acp_timeout = timeout_ms / 1000
     if p == "transcode":
         # ACP protocol run (see acp_agent.py). Agentic mode: the run has a
         # private workspace and a contract file — transcode loads AGENTS.md
@@ -195,11 +206,12 @@ def run_agent_text(
                 user_prompt if mode else combined,
                 model=model,
                 cwd=cwd,
-                timeout_s=timeout_ms / 1000,
+                timeout_s=acp_timeout,
                 env=_child_env(),
+                on_update=on_update,
             )
         except TimeoutError:
-            raise RuntimeError(f"agent (transcode) timed out after {timeout_ms / 1000:.0f}s")
+            raise RuntimeError(f"agent (transcode) timed out after {acp_timeout if acp_timeout is not None else float('inf'):.0f}s")
     if p == "claude":
         # Prompt goes over stdin: avoids argv limits and keeps notes out of `ps`.
         args = ["--print", "--output-format", "text"]
@@ -461,7 +473,9 @@ def generate_deployment_plan(title: str, description: str, provider: str | None 
 def chat_reply(
     message: str, agent: dict | None = None, history: list[dict] | None = None,
     provider: str | None = None, cwd: str | None = None,
+    timeout_s: float | None = None, on_update=None,
 ) -> str:
+    """timeout_s 约定同 run_agent_text：None=配置默认，0=无限等待。"""
     agent = agent or {}
     p = get_provider(provider or agent.get("provider"))
     system = agent.get("system_prompt") or ROLE_PROMPTS["assistant"]
@@ -477,5 +491,7 @@ def chat_reply(
         json_only=False,
         model=agent.get("model") or None,
         cwd=cwd,
+        timeout_s=timeout_s,
+        on_update=on_update,
     )
     return text.strip()[:4000]

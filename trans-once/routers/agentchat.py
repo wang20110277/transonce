@@ -132,11 +132,32 @@ def send_message(tenant_id: str, conversation_id: str, body: dict = Body(...), u
         (conversation_id, content),
     )
     log_activity(ctx, "agent.chat", {"conversationId": conversation_id, "message": content[:160]})
+    # 长任务模式（async=true 或带 workdir 的改文件任务）：后台无超时执行，
+    # 立即返回 run 句柄，前端轮询 run 状态拿到进展与最终回复。
+    ctxmap = conv.get("context") or {}
+    wants_async = bool(body.get("async")) or (bool(ctxmap.get("workdir")) and not body.get("sync"))
+    if wants_async and _chat_async_capable(conv):
+        run = orchestration.start_chat_async(ctx, conv, content, bool(body.get("confirm")))
+        return {
+            "userMessage": serializers.message(user_msg),
+            "run": serializers.agent_run(run),
+            "assistantMessage": None,
+        }
     assistant = orchestration.handle_chat(ctx, conv, content, bool(body.get("confirm")))
     return {
         "userMessage": serializers.message(user_msg),
         "assistantMessage": assistant,
     }
+
+
+def _chat_async_capable(conv: dict) -> bool:
+    """只有 transcode provider 支持无超时长任务（claude/opencode 走原同步路径）。
+    auto / 未配置 → 运行时解析后即 transcode（agents.get_provider 默认），同样支持。"""
+    agent = db.fetch_one(
+        "SELECT provider FROM agents WHERE id=%s", (conv.get("agent_id"),)
+    )
+    provider = (agent or {}).get("provider") or "auto"
+    return provider in ("transcode", "auto", "")
 
 
 @router.post("/chat")
@@ -165,12 +186,56 @@ def quick_chat(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_
         "INSERT INTO messages (conversation_id, role, content) VALUES (%s, 'user', %s) RETURNING *",
         (conv["id"], content),
     )
+    # 长任务模式：与 send_message 同一策略（async=true 或带 workdir）。
+    ctxmap = conv.get("context") or {}
+    wants_async = bool(body.get("async")) or (bool(ctxmap.get("workdir")) and not body.get("sync"))
+    if wants_async and _chat_async_capable(conv):
+        run = orchestration.start_chat_async(ctx, conv, content, bool(body.get("confirm")))
+        return {
+            "conversation": serializers.conversation(conv),
+            "userMessage": serializers.message(user_msg),
+            "run": serializers.agent_run(run),
+            "assistantMessage": None,
+        }
     assistant = orchestration.handle_chat(ctx, conv, content, bool(body.get("confirm")))
     return {
         "conversation": serializers.conversation(conv),
         "userMessage": serializers.message(user_msg),
         "assistantMessage": assistant,
     }
+
+
+@router.get("/chat-runs/{run_id}")
+def chat_run_status(tenant_id: str, run_id: str, user: dict = Depends(get_current_user)):
+    """轮询异步 chat 任务：进展事件 + 结束后的 assistant 消息。
+
+    前端 10s 一拉：running 时渲染 events 尾部为进展；succeeded 时取
+    assistantMessage 落进对话并停轮询；failed/cancelled 同理。
+    """
+    ctx = load_tenant_context(user, tenant_id)
+    run = db.fetch_one(
+        """SELECT * FROM agent_runs WHERE id=%s AND tenant_id=%s AND created_by=%s""",
+        (run_id, tenant_id, user["id"]),
+    )
+    if not run:
+        raise HTTPException(404, "任务不存在")
+    # conversation_id 在事件首条携带（start_chat_async 写入）。
+    events = run.get("events") or []
+    conv_id = (events[0] or {}).get("conversationId") if events else None
+    assistant_message = None
+    if conv_id and run.get("status") != "running":
+        # 任务结束：assistant 消息已由后台线程写回该会话，取时间窗内最新一条。
+        started = run.get("started_at") or run.get("created_at")
+        last = db.fetch_one(
+            """SELECT * FROM messages
+               WHERE conversation_id=%s AND role='assistant'
+               AND (created_at >= %s - interval '2 seconds' OR %s IS NULL)
+               ORDER BY created_at DESC LIMIT 1""",
+            (conv_id, started, started),
+        )
+        if last:
+            assistant_message = serializers.message(last)
+    return {"run": serializers.agent_run(run), "assistantMessage": assistant_message}
 
 
 @router.post("/conversations/{conversation_id}/cancel")
