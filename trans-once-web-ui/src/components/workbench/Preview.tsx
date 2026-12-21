@@ -230,13 +230,22 @@ export function Preview({
 
       {dev?.status === "starting" && (
         <div className="mx-2 my-1 text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1 flex items-center gap-1.5">
-          <Loader2 className="w-3 h-3 animate-spin" /> 正在启动 dev server（首次冷启动可能需要十几秒）…
+          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+          <span className="min-w-0">
+            正在启动 dev server（首次冷启动可能需要十几秒）…
+            {dev.reason && <span className="text-amber-600 dark:text-amber-400">（注意：{dev.reason}）</span>}
+          </span>
         </div>
       )}
 
       {dev?.status === "installing" && (
         <div className="mx-2 my-1 text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1 flex items-center gap-1.5">
-          <Loader2 className="w-3 h-3 animate-spin" /> 未检测到 node_modules，正在自动安装依赖（npm install，冷装可能需要几分钟）…
+          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+          <span className="min-w-0">
+            {dev.reason
+              ? `${dev.reason}，正在自动安装依赖（npm install，冷装可能需要几分钟），装完自动启动…`
+              : "未检测到 node_modules，正在自动安装依赖（npm install，冷装可能需要几分钟），装完自动启动…"}
+          </span>
         </div>
       )}
 

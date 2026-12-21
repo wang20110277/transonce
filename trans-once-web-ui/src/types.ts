@@ -744,7 +744,7 @@ export type WorkbenchFile = {
 
 /** dev server 运行状态（本地工作台「运行」预览真实前端项目）。 */
 export type DevServerStatus = {
-  /** installing = 依赖缺失自动安装中（装完自动拉起 dev server）。 */
+  /** installing = 依赖缺失/新增未装，自动 npm install 中（装完自动拉起 dev server）。 */
   status: "installing" | "starting" | "running" | "stopped";
   port: number | null;
   pid: number | null;
@@ -752,6 +752,8 @@ export type DevServerStatus = {
   ready: boolean;
   returnCode: number | null;
   logTail: string | null;
+  /** installing/starting 附带：安装原因或依赖缺口诊断（后端生成的中文文案）。 */
+  reason?: string | null;
 };
 
 /** 终端会话信息（后端持有 PTY/SSH channel；视图可拆卸重接同一个活 shell）。 */

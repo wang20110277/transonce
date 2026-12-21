@@ -1323,10 +1323,25 @@ def _handle_runserver(
             "未重复启动新进程。右侧「预览」页签正在渲染，说「停掉服务器」可随时停止（会终止该服务）。",
             {"kind": "devserver", "status": "running", "port": result.get("port"), "adopted": True},
         )
+    if result["status"] == "installing":
+        # 依赖缺口（新增/变更/未装）：正在自动 npm install，装完自动拉起。
+        reason = result.get("reason") or "依赖未就绪"
+        return (
+            f"检测到依赖未就绪，正在自动安装（npm install，冷装可能需要几分钟）：{reason}\n"
+            "安装完成后会自动启动 dev server——右侧「预览」页签就绪后自动渲染，"
+            "无需重复发指令。说「停掉服务器」可随时停止。",
+            {"kind": "devserver", "status": "installing", "port": None},
+        )
     if result["status"] == "running":
         reply = (
             f"dev server 已就绪（http://127.0.0.1:{result['port']}）——右侧「预览」页签正在渲染，"
             "改代码保存即自动刷新（HMR）。说「停掉服务器」可随时停止。"
+        )
+    elif result["status"] == "starting" and result.get("reason"):
+        # 护栏路径：依赖缺口自动安装后仍在（装不上），带诊断直接启动。
+        reply = (
+            f"dev server 正在启动（首次冷启动可能需要十几秒）。注意：{result['reason']}，"
+            "若预览报「找不到模块」请手动跑一次 npm install。说「停掉服务器」可随时停止。"
         )
     else:
         reply = (

@@ -180,6 +180,7 @@ def main() -> int:
     run_requirement_picker_checks()
     run_chat_snapshot_checks()
     run_adopt_checks()
+    run_dep_install_checks()
     run_gitcommit_checks()
 
     total = passed + len(failed)
@@ -1143,6 +1144,148 @@ def run_adopt_checks() -> None:
     finally:
         if proc2.poll() is None:
             proc2.terminate()
+
+
+def run_dep_install_checks() -> None:
+    """依赖缺口检测：新增/变更/钉死版本不符 → 先 npm install 再启动。
+
+    核心场景：Agent 改完 package.json（新增依赖）直接「启动并预览」，
+    旧逻辑只看 node_modules 存在与否 → 启动后运行期报「找不到模块」；
+    新逻辑逐项比对声明与已装（含 monorepo 根提升、scoped 包嵌套目录），
+    有缺口就走 installing 闭环。"""
+    import json
+
+    import workspace_dev as wdev
+
+    print("\n[dep check: missing detection]")
+    tmp = Path(tempfile.mkdtemp(prefix="depcheck-"))
+    pkg = tmp / "package.json"
+    pkg.write_text(json.dumps({"dependencies": {"react": "^18.0.0", "vite": "^5.0.0"}}), encoding="utf-8")
+    check("cold dir all missing", wdev._missing_deps(tmp) == ["react", "vite"], str(wdev._missing_deps(tmp)))
+    check("cold dir needs install", wdev._needs_install(tmp) is True)
+
+    # 依赖就绪（node_modules 逐项可查）。
+    for name, ver in (("react", "18.3.1"), ("vite", "5.4.0")):
+        d = tmp / "node_modules" / name
+        d.mkdir(parents=True)
+        (d / "package.json").write_text(json.dumps({"name": name, "version": ver}), encoding="utf-8")
+    check("ready dir no gap", wdev._missing_deps(tmp) == [], str(wdev._missing_deps(tmp)))
+    check("ready dir no install", wdev._needs_install(tmp) is False)
+
+    print("\n[dep check: newly added dependency]")
+    pkg.write_text(json.dumps({"dependencies": {"react": "^18.0.0", "vite": "^5.0.0", "lucide-react": "^0.460.0"}}), encoding="utf-8")
+    m = wdev._missing_deps(tmp)
+    check("added dep detected", m == ["lucide-react"], str(m))
+    reason = wdev._install_reason(tmp, m)
+    check("reason mentions the dep", "lucide-react" in reason, reason)
+
+    print("\n[dep check: exact pinned version drift]")
+    pkg.write_text(json.dumps({"dependencies": {"react": "^18.0.0", "vite": "5.4.0", "lodash": "4.17.21"}}), encoding="utf-8")
+    m = wdev._missing_deps(tmp)
+    check("pinned missing listed", m == ["lodash"], str(m))
+    d = tmp / "node_modules" / "lodash"
+    d.mkdir(parents=True)
+    (d / "package.json").write_text(json.dumps({"name": "lodash", "version": "4.17.20"}), encoding="utf-8")
+    m = wdev._missing_deps(tmp)
+    check("pinned mismatch listed with both versions", m == ["lodash@4.17.21（已装 4.17.20）"], str(m))
+
+    # 范围版本漂移不误报（^18 但已装 19：npm 自己解析，启动前无从比对）。
+    (tmp / "node_modules" / "react" / "package.json").write_text(json.dumps({"name": "react", "version": "19.0.0"}), encoding="utf-8")
+    m = wdev._missing_deps(tmp)
+    check("range drift not flagged", m == ["lodash@4.17.21（已装 4.17.20）"], str(m))
+
+    print("\n[dep check: scoped + devDependencies + monorepo]")
+    pkg.write_text(json.dumps({
+        "dependencies": {"react": "^18.0.0", "@scope/pkg": "^1.0.0", "lodash": "4.17.21"},
+        "devDependencies": {"vite": "^5.0.0"},
+    }), encoding="utf-8")
+    m = wdev._missing_deps(tmp)
+    check("scoped dep missing listed", "@scope/pkg" in m, str(m))
+    sd = tmp / "node_modules" / "@scope" / "pkg"
+    sd.mkdir(parents=True)
+    (sd / "package.json").write_text(json.dumps({"name": "@scope/pkg", "version": "1.2.0"}), encoding="utf-8")
+    check("scoped dep resolved via nested dir", "@scope/pkg" not in wdev._missing_deps(tmp), str(wdev._missing_deps(tmp)))
+
+    # monorepo：选定目录是子包，依赖提升在根 node_modules。
+    root = Path(tempfile.mkdtemp(prefix="depcheck-root-"))
+    (root / "package.json").write_text(json.dumps({"workspaces": ["apps/*"]}), encoding="utf-8")
+    app = root / "apps" / "web"
+    app.mkdir(parents=True)
+    (app / "package.json").write_text(json.dumps({"dependencies": {"react": "^18.0.0"}}), encoding="utf-8")
+    check("monorepo cold child needs install", wdev._missing_deps(app) == ["react"], str(wdev._missing_deps(app)))
+    rn = root / "node_modules" / "react"
+    rn.mkdir(parents=True)
+    (rn / "package.json").write_text(json.dumps({"name": "react", "version": "18.3.1"}), encoding="utf-8")
+    check("monorepo hoisted satisfies child", wdev._missing_deps(app) == [], str(wdev._missing_deps(app)))
+
+    print("\n[dep check: start flow with install loop and guardrail]")
+    import subprocess as sp
+    import time as _time
+
+    real_popen = wdev.subprocess.Popen
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = 424242
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        stdout = iter([])
+
+    class _FakeRunResult:
+        def __init__(self):
+            self.returncode = 0
+            self.stdout = ""
+            self.stderr = ""
+
+    real_run = sp.run
+    work = Path(tempfile.mkdtemp(prefix="depcheck-start-"))
+    # node_modules 已存在（vite 已装）；react 是 fake install 永远装不上的包
+    # ——模拟真实护栏场景：npm 报成功但缺口仍在（registry 里没有/缓存异常）。
+    (work / "package.json").write_text(json.dumps({"dependencies": {"react": "18.3.1", "vite": "^5.0.0"}}), encoding="utf-8")
+    vd = work / "node_modules" / "vite"
+    vd.mkdir(parents=True)
+    (vd / "package.json").write_text(json.dumps({"name": "vite", "version": "5.4.0"}), encoding="utf-8")
+    try:
+        wdev.subprocess.Popen = lambda *a, **k: _FakeProc()
+        sp.run = lambda argv, **kw: _FakeRunResult()
+
+        def _wait_install_done(wd: Path) -> dict:
+            for _ in range(200):
+                _time.sleep(0.05)
+                rec = wdev._installs.get(str(wd))
+                if rec and not rec.get("running"):
+                    return rec
+            return wdev._installs.get(str(wd), {})
+
+        r1 = wdev.start(work, "npm run dev")
+        check("start returns installing with reason", r1["status"] == "installing" and "react" in (r1.get("reason") or ""), str(r1))
+        _wait_install_done(work)
+        s2 = wdev.status(work)
+        check("status retries install once (attempts=2)", s2["status"] == "installing" and wdev._installs[str(work)]["attempts"] == 2, str(s2))
+        _wait_install_done(work)
+        s3 = wdev.status(work)
+        # 护栏：两次装完缺口仍在 → 不再自动安装，带诊断直接启动。
+        check(
+            "guardrail starts dev anyway with diagnosis",
+            s3["status"] == "starting" and bool(s3.get("reason")),
+            str(s3),
+        )
+        check(
+            "guardrail reason carries gap info",
+            s3.get("reason") and "react" in s3["reason"],
+            str(s3.get("reason")),
+        )
+        check("process registered", str(work) in wdev._processes, str(list(wdev._processes)))
+    finally:
+        wdev.subprocess.Popen = real_popen
+        sp.run = real_run
+        wdev._installs.clear()
+        wdev._processes.clear()
 
 
 def run_chat_snapshot_checks() -> None:

@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -40,6 +41,10 @@ ALLOWED_START_COMMANDS = ("npm run dev", "npm start", "yarn dev", "pnpm dev")
 READY_TIMEOUT_SECONDS = 90.0
 # 依赖自动安装的超时（秒）：冷装大 monorepo 可能到分钟级。
 INSTALL_TIMEOUT_SECONDS = 300.0
+# 依赖自动安装的最大自动重试次数（防死循环）：npm 报成功但缺口仍在
+#（装不上）时最多自动重装这么多次，之后停止自动安装、带诊断直接启动，
+# 把日志交给用户。进程成功拉起后会复位计数。
+INSTALL_MAX_ATTEMPTS = 2
 # 启动日志上限（字节）：滚存，防失控脚本拖垮内存。
 STARTUP_LOG_MAX_BYTES = 512 * 1024
 # 日志尾部诊断保留量（字节）：进程异常退出时带回问题现场。
@@ -55,15 +60,10 @@ _processes: dict[str, dict] = {}
 _installs: dict[str, dict] = {}
 
 
-def _needs_install(workdir: Path) -> bool:
-    """依赖未装判定：node_modules 缺失（monorepo 根与选定目录任一有
-    package.json 且无 node_modules 即需安装）。npm workspaces 的依赖
-    提升在根 node_modules，选定目录可能是子包，两处都查。"""
-    if not (workdir / "package.json").exists():
-        return False
-    if (workdir / "node_modules").exists():
-        return False
-    # 选定目录无 node_modules：monorepo 根（向上找 workspaces 声明）装过也算。
+def _monorepo_root(workdir: Path) -> Path | None:
+    """向上找声明了 workspaces 的 package.json 所在目录（无则 None）。
+
+    npm workspaces 的依赖提升在根 node_modules，选定目录可能是子包。"""
     for parent in [workdir, *workdir.parents]:
         pkg = parent / "package.json"
         if not pkg.exists():
@@ -73,18 +73,142 @@ def _needs_install(workdir: Path) -> bool:
         except OSError:
             continue
         if '"workspaces"' in text:
-            return not (parent / "node_modules").exists()
-    return True
+            return parent
+    return None
+
+
+def _load_pkg(workdir: Path) -> dict | None:
+    pkg = workdir / "package.json"
+    if not pkg.exists():
+        return None
+    try:
+        return json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def _missing_deps(workdir: Path) -> list[str]:
+    """列出当前 package.json 声明、但磁盘 node_modules 里找不到（或精确
+    版本钉死且对不上）的依赖。
+
+    覆盖两类场景：
+    1. node_modules 整个缺失（或 monorepo 根没装）——原「冷装」路径；
+    2. node_modules 在但依赖是后加的/版本改了（Agent 写完新 package.json
+       直接启动会让 dev server 运行期报「找不到模块」）。
+
+    范围判定：查不到任何已装包（全新目录）只报缺失，不报版本；能查到
+    已装包（正常装过）才做精确版本的钉死比对——范围写法本来就没有唯一
+    对应物可查，比对不了。"""
+    pkg = _load_pkg(workdir)
+    if not pkg:
+        return []
+    deps: dict[str, str] = {}
+    for section in ("dependencies", "devDependencies"):
+        value = pkg.get(section)
+        if isinstance(value, dict):
+            deps.update(value)
+    if not deps:
+        return []
+
+    # node_modules 解析顺序：选定目录（无则视为冷装）→ monorepo 根提升。
+    local_modules = workdir / "node_modules"
+    root = _monorepo_root(workdir)
+    root_modules = root / "node_modules" if root else None
+    if not local_modules.is_dir() and not (root_modules and root_modules.is_dir()):
+        return sorted(deps)
+
+    def _installed(name: str) -> str | None:
+        """已装版本号：选目录 → 根（提升）查找；scoped 包走嵌套目录。"""
+        try:
+            candidates = [workdir / "node_modules", root_modules] if root_modules else [workdir / "node_modules"]
+            for base in candidates:
+                if base is None:
+                    continue
+                pkg_dir = base.joinpath(*name.split("/"))
+                installed = _load_pkg(pkg_dir)
+                if installed is not None:
+                    return installed.get("version")
+        except OSError:
+            return None
+        return None
+
+    # 「装过东西」才比对精确版本：全新目录（一个已装包都查不到）大概率
+    # 还没跑过安装，全量装即可，把版本差异堆到安装日志里没有意义。
+    any_installed = any(_installed(name) is not None for name in deps)
+    missing: list[str] = []
+    for name, want in deps.items():
+        got = _installed(name)
+        if got is None:
+            missing.append(name)
+        elif any_installed and got != want and _EXACT_VERSION_RE.fullmatch(want):
+            # 仅精确版本（1.2.3 形态）钉死比对；范围/标签（^ ~/latest/*）
+            # 交给 npm 自行解析，启动前无法机械验证，不误报。
+            missing.append(f"{name}@{want}（已装 {got}）")
+    return sorted(missing)
+
+
+_EXACT_VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
+
+
+def _needs_install(workdir: Path) -> bool:
+    """依赖就绪判定（磁盘现状为准）：
+
+    1. 无 package.json → False（start 入口另有存在性校验）；
+    2. package.json 声明的依赖逐个能在 node_modules（含 monorepo 根提升）
+       找到、且精确版本钉死的没有漂移 → False（直接启动）；
+    3. 否则（目录缺失 / 新增依赖未装 / 钉死版本不符）→ True，先安装
+       再启动（installing 闭环）。"""
+    return bool(_missing_deps(workdir))
+
+
+def _install_reason(workdir: Path, missing: list[str]) -> str | None:
+    """安装原因的中文描述（installing 状态带给前端展示）。
+
+    全量缺失且目录里没有任何已装包 → 冷装文案；否则逐项亮出缺口
+    （Agent 新增依赖场景一眼能看出缺什么）。"""
+    if not missing:
+        return None
+    root = _monorepo_root(workdir)
+    nm = workdir / "node_modules"
+    root_nm = root / "node_modules" if root is not None else None
+    has_modules = nm.is_dir() or (root_nm is not None and root_nm.is_dir())
+    if not has_modules:
+        return "依赖未安装（未检测到 node_modules），先执行 npm install"
+    # 目录有 node_modules：看里面是否真有已装包（空目录/只建了壳不算）。
+    pkg = _load_pkg(workdir) or {}
+    declared = [*(pkg.get("dependencies") or {}), *(pkg.get("devDependencies") or {})]
+    def _probe_dir(base):
+        try:
+            return any(p.is_dir() for p in base.iterdir()) if base.is_dir() else False
+        except OSError:
+            return False
+    any_installed = any(
+        nm.joinpath(*name.split("/")).is_dir() or (root_nm is not None and root_nm.joinpath(*name.split("/")).is_dir())
+        for name in declared
+    ) or _probe_dir(nm) or (root_nm is not None and _probe_dir(root_nm))
+    if not any_installed and len(missing) == len(declared):
+        return f"依赖未安装（node_modules 为空，缺 {len(missing)} 项），先执行 npm install"
+    shown = "、".join(missing[:10])
+    more = len(missing) - 10
+    return f"检测到新增/变更的依赖未安装：{shown}" + (f"（另 {more} 项）" if more > 0 else "")
 
 
 def _run_install(workdir: Path, command: str = "npm run dev") -> None:
-    """后台跑 npm install，进度写 _installs 供 status 轮询。"""
+    """后台跑 npm install，进度写 _installs 供 status 轮询。
+
+    装完自检依赖缺口（stillMissing）：npm 报成功但缺口仍在（缓存/registry
+    异常）时，status 自动拉起链路据此停手并给出诊断，避免无限重装循环。"""
     key = str(workdir)
     with _process_lock:
         entry = _installs.get(key)
         if entry and entry.get("running"):
             return
-        _installs[key] = {"running": True, "ok": None, "log": "", "command": command, "started_at": time.time()}
+        _installs[key] = {
+            "running": True, "ok": None, "log": "", "command": command,
+            "started_at": time.time(),
+            "reason": (entry or {}).get("reason"),
+            "attempts": (entry or {}).get("attempts") or 1,
+        }
     try:
         proc = subprocess.run(
             ["npm", "install", "--no-audit", "--no-fund"],  # noqa: S603 — argv 白名单命令
@@ -100,7 +224,14 @@ def _run_install(workdir: Path, command: str = "npm run dev") -> None:
         ok = False
         log = f"npm install 执行失败：{exc}"
     with _process_lock:
-        _installs[key] = {"running": False, "ok": ok, "log": log, "command": command, "started_at": time.time()}
+        prev = _installs.get(key) or {}
+        _installs[key] = {
+            "running": False, "ok": ok, "log": log, "command": command,
+            "started_at": prev.get("started_at") or time.time(),
+            "reason": prev.get("reason"),
+            "attempts": prev.get("attempts") or 1,
+            "stillMissing": _missing_deps(workdir) if ok else None,
+        }
 
 
 def start(workdir: Path, command: str) -> dict:
@@ -117,6 +248,8 @@ def start(workdir: Path, command: str) -> dict:
     if not (workdir / "package.json").exists():
         raise ValueError("该目录没有 package.json，无法启动前端 dev server")
 
+    # 全程持锁一次：下面的分支要原子读写 _processes / _installs（_run_install
+    # 在独立线程里拿锁，不与本处嵌套——非重入锁不能嵌套获取）。
     with _process_lock:
         existing = _processes.get(key)
         if existing:
@@ -132,21 +265,39 @@ def start(workdir: Path, command: str) -> dict:
         if adopted:
             return _adopted_status(adopted)
 
-        # 依赖未装：先自动 npm install（dev server 没依赖会秒退）。安装是
-        # 分钟级操作，起后台线程并立即返回 installing 状态；装完由 status
-        # 轮询发现后自动拉起 dev server（见 status()），一次「启动并预览」
-        # 无感闭环。
+        # 依赖未就绪：先自动 npm install（node_modules 缺失，或 package.json
+        # 新增/变更了依赖——Agent 写完新 package.json 直接启动会让 dev
+        # server 运行期报「找不到模块」，先装再起）。安装是分钟级操作，起
+        # 后台线程并立即返回 installing 状态；装完由 status 轮询发现后自动
+        # 拉起 dev server（见 status()），一次「启动并预览」无感闭环。
         install = _installs.get(key)
-        if _needs_install(workdir) and not (install and install.get("running")):
+        attempts = int((install or {}).get("attempts") or 0)
+        if _needs_install(workdir) and not (install and install.get("running")) and attempts < INSTALL_MAX_ATTEMPTS:
             # 判定以磁盘现状为准：node_modules 又被删了（用户清理/切分支），
-            # 即使内存里记着「装成功过」也要重装；install 记录只用于避免
-            # 同一时刻重复起安装任务。
+            # 即使内存里记着「装成功过」也要重装。attempts 防死循环护栏：
+            # npm 报成功但缺口仍在（装不上）时最多自动重装两次，之后停下
+            # 把日志交给用户。进程成功拉起后计数复位（见下方）。
+            reason = _install_reason(workdir, _missing_deps(workdir))
+            _installs[key] = {
+                "running": False, "ok": None, "log": "",
+                "command": command, "reason": reason,
+                "started_at": time.time(), "attempts": attempts + 1,
+            }
             threading.Thread(target=_run_install, args=(workdir, command), daemon=True).start()
             return {
                 "status": "installing",
                 "port": None, "pid": None, "command": command,
                 "ready": False, "returnCode": None, "logTail": None,
+                "reason": reason,
             }
+        # 未进入安装分支的可能：依赖已就绪，或达到护栏上限（缺口装不上，
+        # 重复 install 无法解决）——后者带诊断直接启动，进程秒退时路由层
+        # 会把 logTail 报给用户，活着则预览里能看到真实报错。
+        gap_warning = (
+            _install_reason(workdir, install["stillMissing"])
+            if install and install.get("ok") is True and install.get("stillMissing") and attempts >= INSTALL_MAX_ATTEMPTS
+            else None
+        )
 
         launcher, *rest = command.split()
         proc = subprocess.Popen(
@@ -166,10 +317,17 @@ def start(workdir: Path, command: str) -> dict:
             "log": "",
         }
         _processes[key] = entry
+        # 进程成功拉起：安装闭环走完，重试计数复位（下次 package.json 再变
+        # 仍会正常触发自动安装）。
+        if install is not None:
+            install["attempts"] = 0
         threading.Thread(target=_consume_output, args=(entry,), daemon=True).start()
         # 后台发现端口：不打断本调用，前端轮询 status 获取结果。
         threading.Thread(target=_discover_port, args=(entry,), daemon=True).start()
-        return _live_status(entry)
+        result = _live_status(entry)
+        if gap_warning and result.get("status") == "starting":
+            result["reason"] = gap_warning
+        return result
 
 
 def _adopted_status(adopted: dict) -> dict:
@@ -199,12 +357,14 @@ def status(workdir: Path) -> dict:
                 "status": "installing", "port": None, "pid": None, "command": None,
                 "ready": False, "returnCode": None,
                 "logTail": (install.get("log") or "")[-LOG_TAIL_BYTES:],
+                "reason": install.get("reason"),
             }
         entry = _processes.get(key)
         if not entry:
             # 安装刚完成：锁外调 start 自动拉起 dev server（start 内部也要拿
             # _process_lock——持锁重入会死锁，status 端点会被挂死）。start
-            # 内部会重新按磁盘现状判定依赖（装完又被删的场景走重装路径）。
+            # 内部会重新按磁盘现状判定依赖（装完又被删的场景走重装路径）；
+            # 装完仍有缺口时 start 的 attempts 护栏会停住重装、带诊断启动。
             if install and install.get("ok") is True:
                 resume_command = install.get("command") or "npm run dev"
                 _process_lock.release()
