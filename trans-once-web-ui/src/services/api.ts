@@ -353,6 +353,8 @@ export const api = {
       post<WorkbenchGitStatus & { ok: true; summary: string }>(`${T(tid)}/workspace/git-commit`, { message, root }),
     gitPush: (tid: string, root?: string) =>
       post<WorkbenchGitStatus & { ok: true; output: string }>(`${T(tid)}/workspace/git-push`, { root }),
+    gitPull: (tid: string, root?: string) =>
+      post<WorkbenchGitStatus & { ok: true; output: string; fastForward: boolean; changed: string[] }>(`${T(tid)}/workspace/git-pull`, { root }),
     file: (tid: string, path: string, root?: string) =>
       get<WorkbenchFile>(`${T(tid)}/workspace/file?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
     saveFile: (tid: string, path: string, content: string, root?: string) =>

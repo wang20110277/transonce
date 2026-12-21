@@ -370,6 +370,26 @@ def git_push(
     return {"ok": True, "output": output, **workspace_git.git_status(base)}
 
 
+@router.post("/workspace/git-pull")
+def git_pull(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """拉取远端并快进合并到当前分支（分叉/冲突时拒绝并透传原因）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    try:
+        result = workspace_git.pull(base)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.git_pulled", {
+        "fastForward": result["fastForward"],
+        "changed": result["changed"][:20],
+    })
+    return {"ok": True, **result, **workspace_git.git_status(base)}
+
+
 @router.get("/workspace/file")
 def read_file(
     tenant_id: str,

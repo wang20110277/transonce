@@ -229,6 +229,73 @@ def commit(root: Path, message: str) -> str:
     return first[:120] or "已提交"
 
 
+def pull(root: Path) -> dict:
+    """拉取远端并合并到当前分支（git pull --ff-only origin <branch>）。
+
+    只接受快进合并——远端与本地的历史分叉时拒绝，绝不静默产生合并提交；
+    用户需要先提交本地变更或手动处理冲突，git 原话透传（ValueError）。
+    空仓库（无提交）/分离 HEAD / 无远端 / 无上游分支给出明确文案。
+    返回 {output, fastForward, changed}: fastForward 标识本次是否真的前进
+    （比较前后 HEAD），changed 列出被更新的文件（有 diff 时非空）。
+    """
+    if not (root / ".git").exists():
+        raise ValueError("非 git 仓库，请先初始化")
+    if remote_url(root) is None:
+        raise ValueError("未配置 origin 远端，请先在终端执行 git remote add origin <url>")
+    branch = git_status(root).get("branch")
+    if not branch or branch == "(detached)":
+        raise ValueError("当前处于分离 HEAD 状态，无法拉取")
+    before = _head(root)
+    # 先探测远端是否有该分支（无上游时 pull 会给含混的「no tracking
+    # information」报错）；git ls-remote 快速失败且不改本地状态。
+    try:
+        ls = _run(root, ["ls-remote", "--heads", "origin", branch], timeout=GIT_WRITE_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git ls-remote 失败（超时或网络不可达）：{exc}") from exc
+    if ls.returncode != 0:
+        raise ValueError(_stderr_hint(ls))
+    if not ls.stdout.strip():
+        raise ValueError(f"远端 origin 上没有分支 {branch}（先推送建立，或检查分支名）")
+    try:
+        proc = _run(root, ["pull", "--ff-only", "origin", branch], timeout=GIT_WRITE_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"git pull 失败（超时或网络不可达）：{exc}") from exc
+    if proc.returncode != 0:
+        # 冲突/分叉/工作区脏导致的拒绝：git 原话最有用，透传。
+        raise ValueError(_stderr_hint(proc))
+    after = _head(root)
+    out = (proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip()
+    changed = _changed_files(root, before, after) if before and after and before != after else []
+    return {
+        "output": "\n".join(out.splitlines()[:6])[:300] or "已是最新",
+        "fastForward": bool(before and after and before != after),
+        "changed": changed,
+    }
+
+
+def _head(root: Path) -> str | None:
+    """当前 HEAD 的完整 sha（无提交返回 None）。"""
+    try:
+        proc = _run(root, ["rev-parse", "HEAD"])
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", errors="replace").strip() or None
+
+
+def _changed_files(root: Path, before: str, after: str, limit: int = 200) -> list[str]:
+    """两个提交之间被改动的文件（pull 后给用户看「更新了什么」）。"""
+    try:
+        proc = _run(root, ["diff", "--name-only", before, after], timeout=10)
+    except Exception:  # noqa: BLE001
+        return []
+    if proc.returncode != 0:
+        return []
+    return [l.strip() for l in proc.stdout.decode("utf-8", errors="replace").splitlines()
+            if l.strip()][:limit]
+
+
 def push(root: Path) -> str:
     """推送当前分支到 origin（首次自动 -u 建立跟踪）；返回结果摘要。"""
     if not (root / ".git").exists():

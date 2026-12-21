@@ -315,6 +315,86 @@ def run_git_checks() -> None:
         check("missing git binary degrades to empty status",
               wgit.git_status(repo) == {"branch": None, "entries": {}, "letters": {}})
 
+    # --- git pull：快进 / 已最新 / 分叉拒绝 / 无远端 --------------------------
+    print("\n[git: pull fast-forward, up-to-date, divergence rejection]")
+    # 裸仓库当 origin：worktree 的远端操作全走本地文件路径，无需网络。
+    origin = Path(tempfile.mkdtemp(prefix="workspace-git-origin-"))
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True, timeout=15)
+    puller = Path(tempfile.mkdtemp(prefix="workspace-git-pull-"))
+
+    def _pgit(*args: str):
+        subprocess.run(["git", "-C", str(puller), *args], check=True, capture_output=True, timeout=15)
+
+    _pgit("init", "-q")
+    _pgit("config", "user.email", "t@local")
+    _pgit("config", "user.name", "t")
+    (puller / "a.txt").write_text("v1", encoding="utf-8")
+    _pgit("add", ".")
+    _pgit("commit", "-q", "-m", "init")
+    _pgit("remote", "add", "origin", str(origin))
+    _pgit("push", "-q", "-u", "origin", "master")
+
+    # 1) 已最新：远端无新提交。
+    r0 = wgit.pull(puller)
+    check("pull up-to-date returns fastForward=false", r0["fastForward"] is False, str(r0))
+    # 本机 git 可能输出中文（已配置 zh_CN）或英文（CI），两种都接受。
+    check("pull up-to-date output mentions latest",
+          "Already up to date" in r0["output"] or "已经是最新的" in r0["output"], r0["output"])
+
+    # 2) 快进：远端新提交 → 本地前进，changed 列出更新的文件。
+    _pgit("fetch", "-q", "origin")
+    _pgit("checkout", "-q", "-b", "tmp", "origin/master")
+    (puller / "b.txt").write_text("new", encoding="utf-8")
+    _pgit("add", ".")
+    _pgit("commit", "-q", "-m", "remote work")
+    _pgit("push", "-q", "origin", "tmp:master")
+    _pgit("checkout", "-q", "master")
+    _pgit("branch", "-q", "-D", "tmp")
+    r1 = wgit.pull(puller)
+    check("pull fast-forwarded", r1["fastForward"] is True, str(r1))
+    check("pull changed files listed", "b.txt" in r1["changed"], str(r1["changed"]))
+    check("pull result file materialized", (puller / "b.txt").read_text(encoding="utf-8") == "new")
+    _pgit("reset", "-q", "--hard", "HEAD~1")  # 回退，重复利用同一对仓库测分叉
+
+    # 3) 分叉拒绝：本地领先 + 远端领先 → --ff-only 拒绝，绝无合并提交。
+    #    远端新提交用「临时分支 + push 回 master」制造，避免在主工作区
+    #    直接 checkout 远端文件（脏工作区会被拒）。
+    (puller / "local.txt").write_text("l", encoding="utf-8")
+    _pgit("add", ".")
+    _pgit("commit", "-q", "-m", "local work")
+    _pgit("fetch", "-q", "origin")
+    _pgit("checkout", "-q", "-b", "tmp2", "origin/master")
+    (puller / "c.txt").write_text("remote", encoding="utf-8")
+    _pgit("add", ".")
+    _pgit("commit", "-q", "-m", "another remote work")
+    _pgit("push", "-q", "origin", "tmp2:master")
+    _pgit("checkout", "-q", "master")
+    _pgit("branch", "-q", "-D", "tmp2")
+    try:
+        wgit.pull(puller)
+        check("divergent pull rejected", False, "no raise")
+    except ValueError as e:
+        # git 中英文环境都可能：快进失败中英两版提示都认。
+        check("divergent pull rejected",
+              any(k in str(e) for k in ("fast-forward", "divergent", "快进", "分歧", "各自")), str(e))
+    log_count = subprocess.run(["git", "-C", str(puller), "rev-list", "--count", "HEAD"],
+                               capture_output=True, timeout=10).stdout.decode().strip()
+    check("divergent rejection left no merge commit", log_count == "2", log_count)
+
+    # 4) 无远端 / 非仓库：明确文案。
+    try:
+        wgit.pull(repo if False else Path(tempfile.mkdtemp(prefix="workspace-git-nopull-")))
+        check("non-repo pull rejected", False, "no raise")
+    except ValueError as e:
+        check("non-repo pull rejected", "git 仓库" in str(e), str(e))
+    no_remote = Path(tempfile.mkdtemp(prefix="workspace-git-noremote-"))
+    subprocess.run(["git", "-C", str(no_remote), "init", "-q"], check=True, capture_output=True, timeout=15)
+    try:
+        wgit.pull(no_remote)
+        check("no-remote pull rejected", False, "no raise")
+    except ValueError as e:
+        check("no-remote pull rejected", "未配置 origin" in str(e), str(e))
+
     # 路由端点：git-status 挂在 workspace.read 之后
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

@@ -1,11 +1,12 @@
 // 工作台 Git 管理器——仿 VSCode 源代码管理面板：
 //   变更列表分「暂存的更改 / 更改」两组；逐文件 +/− 暂存；
-//   提交框（⌘/Ctrl+Enter）；推送按钮（首次 -u 建立跟踪）；
+//   提交框（⌘/Ctrl+Enter）；拉取按钮（--ff-only 快进，分叉拒绝）；
+//   推送按钮（首次 -u 建立跟踪）；
 //   「历史」子页展示提交 log（hash/作者/时间/说明）；
 //   非 git 仓库时引导一键初始化；操作输出与错误就地展示。
 import { useCallback, useEffect, useState } from "react";
 import {
-  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Loader2, Check, File as FileIcon, FileCode2, Trash2, Undo2, FolderOpen,
+  ChevronDown, ChevronLeft, GitBranch, GitCommitHorizontal, GitCompareArrows, History, Plus, Minus, RefreshCw, Upload, Download, Loader2, Check, File as FileIcon, FileCode2, Trash2, Undo2, FolderOpen,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
@@ -275,6 +276,18 @@ export function GitPanel({
       const r = await api.workspace.gitPush(tid, root || undefined);
       setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
       setOutput(r.output || "已推送");
+    });
+
+  const doPull = () =>
+    guard("pull", async () => {
+      const r = await api.workspace.gitPull(tid, root || undefined);
+      setGit({ branch: r.branch, entries: r.entries, letters: r.letters });
+      // 快进时把「更新了什么」带进成功消息，让用户知道拉下来了什么。
+      const what = r.fastForward
+        ? `快进 ${r.changed.length} 个文件${r.changed.length ? `：\n${r.changed.slice(0, 10).join("、")}${r.changed.length > 10 ? " 等" : ""}` : ""}`
+        : "已是最新";
+      setOutput(`${r.output || "已拉取"}\n${what}`);
+      onMutated?.(); // 快进会改工作区文件——通知文件树刷新。
     });
 
   const initRepo = () =>
@@ -684,6 +697,15 @@ export function GitPanel({
           >
             {busy === "commit" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
             提交{staged.length ? ` (${staged.length})` : ""}
+          </Button>
+          <Button
+            variant="outline" size="sm" className="h-7 text-[11px]"
+            disabled={!isRepo || !!busy}
+            title="拉取远端并快进合并（分叉或冲突时拒绝并提示处理）"
+            onClick={() => void doPull()}
+          >
+            {busy === "pull" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            拉取
           </Button>
           <Button
             variant="outline" size="sm" className="h-7 text-[11px]"
