@@ -143,9 +143,18 @@ def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
 
 
 def status(workdir: Path) -> dict:
-    """指定工作目录的移动预览状态（含帧计数与端口）。"""
+    """指定工作目录的移动预览状态（含帧计数与端口）。
+
+    install 失败记录不压过活进程：flutter 软链修好等场景下，start()
+    已把进程拉起来（帧泵在跑），旧失败残留只作历史信息丢弃——
+    否则前端轮询永远 stopped，镜像渲染不出来。"""
     key = str(workdir)
     with _process_lock:
+        entry = _processes.get(key)
+        if entry:
+            live = _live_status(entry)
+            _installs.pop(key, None)  # 有 entry 就清 install 残留（活/停都清）
+            return live
         install = _installs.get(key)
         if install and install.get("running"):
             return _stopped_like_status("installing", install.get("reason"))
@@ -153,19 +162,16 @@ def status(workdir: Path) -> dict:
             result = _stopped_like_status("stopped", "依赖安装失败（flutter pub get）")
             result["logTail"] = f"flutter pub get 失败：\n{(install.get('log') or '')[-LOG_TAIL_BYTES:]}"
             return result
-        entry = _processes.get(key)
-        if not entry:
-            if install and install.get("ok") is True:
-                # pub get 完成：锁外重入 start 自动拉起（见 workspace_dev.status 同款注释）。
-                resume = install.get("mode") or "mirror"
-                device = install.get("device_id")
-                _process_lock.release()
-                try:
-                    return start(workdir, resume, device)
-                finally:
-                    _process_lock.acquire()
-            return _stopped_like_status("stopped", None)
-        return _live_status(entry)
+        if install and install.get("ok") is True:
+            # pub get 完成：锁外重入 start 自动拉起（见 workspace_dev.status 同款注释）。
+            resume = install.get("mode") or "mirror"
+            device = install.get("device_id")
+            _process_lock.release()
+            try:
+                return start(workdir, resume, device)
+            finally:
+                _process_lock.acquire()
+        return _stopped_like_status("stopped", None)
 
 
 def stop(workdir: Path) -> dict:
