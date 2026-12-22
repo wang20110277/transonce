@@ -87,7 +87,7 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
         if (res.run && !res.assistantMessage) {
           // 长任务：后台无超时执行，进入轮询模式（loading 保持，可停止）。
           setMessages((m) => [...m.filter((x) => x !== optimistic), res.userMessage]);
-          startRunPolling(res.run.id);
+          startRunPolling(res.run.id, activeId);
         } else {
           setMessages((m) => [...m.filter((x) => x !== optimistic), res.userMessage, res.assistantMessage!]);
         }
@@ -99,7 +99,7 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
         if (res.run && !res.assistantMessage) {
           setMessages([res.userMessage]);
           await refreshConversations();
-          startRunPolling(res.run.id);
+          startRunPolling(res.run.id, res.conversation.id); // 草稿首条：setActiveId 未进本闭包，必须显式传
         } else {
           setMessages([res.userMessage, res.assistantMessage!]);
           await refreshConversations();
@@ -116,8 +116,10 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
     }
   }
 
-  /** 启动长任务轮询：10s 一拉，进展事件实时展示；结束把 assistant 回复落进对话。 */
-  function startRunPolling(runId: string) {
+  /** 启动长任务轮询：10s 一拉，进展事件实时展示；结束把 assistant 回复落进对话。
+   * cid 显式传入会话 id：草稿新会话首条消息时 setState 尚未反映到本渲染闭包，
+   * 若依赖 state 里的 activeId 会拿到 null，导致任务结束后不重拉消息（回复「消失」）。 */
+  function startRunPolling(runId: string, cid?: string) {
     stopRunPolling();
     setRunProgress({ id: runId, status: "running", taskType: "chat", events: [], input: "", startedAt: new Date().toISOString() });
     const tick = async () => {
@@ -134,7 +136,8 @@ export function useChatSession(tid: string | null, projectId: string | null = nu
           }
           setLoading(false);
           await refreshWorkspace();
-          if (activeId) await loadMessages(activeId, undefined);
+          const target = cid ?? activeId; // 闭包内 state 可能陈旧，优先用启动时显式传入的会话 id
+          if (target) await loadMessages(target, undefined);
         }
       } catch {
         // 单次轮询失败（网络抖动）静默重试，下个 tick 继续。
