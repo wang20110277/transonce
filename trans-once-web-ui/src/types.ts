@@ -767,12 +767,14 @@ export type ProjectTypeInfo = {
   suggestedCommand: string;
 };
 
-/** 移动设备信息（flutter devices + adb devices 合并去重）。 */
+/** 移动设备信息（flutter devices + simctl + adb devices 合并去重）。 */
 export type MobileDeviceInfo = {
   id: string;
   name: string;
   platform: "android" | "ios" | "unknown";
   type: "emulator" | "device";
+  /** iOS 模拟器才有：Shutdown（未启动，预览时会自动 boot）/ Booted。 */
+  state?: "Shutdown" | "Booted" | string;
 };
 
 export type DeviceList = {

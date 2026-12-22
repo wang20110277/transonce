@@ -77,6 +77,15 @@ def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
         raise ValueError("该目录不是 Flutter 项目（缺 pubspec.yaml），移动预览暂只支持 Flutter 项目")
 
     key = str(workdir)
+    # iOS 模拟器（UDID 形态）：flutter run 不自动 boot 关机状态的模拟器
+    # （flutter_tools 设备发现只认 booted），先由平台引导 + 等就绪，否则
+    # flutter 报 "No supported devices" 或首个 install 被 SIGTERM。放锁外：
+    # bootstatus 冷启动可达数十秒，别阻塞 status 轮询（持有同一把锁）。
+    if mode == "mirror" and device_id and re.fullmatch(r"[0-9A-Fa-f-]{36}", device_id):
+        import workspace_project
+
+        workspace_project._boot_simulator(device_id)
+        workspace_project._wait_simulator_ready(device_id)
     with _process_lock:
         existing = _processes.get(key)
         if existing:

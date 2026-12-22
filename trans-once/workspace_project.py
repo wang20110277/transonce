@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 # 设备发现子进程的超时（秒）：工具不存在会 FileNotFoundError，慢也只是几秒。
@@ -125,12 +126,19 @@ def toolchains() -> dict:
 
 
 def list_devices() -> dict:
-    """合并 flutter devices 与 adb devices 的在线设备（去重）。
+    """合并 flutter devices / simctl / adb 的可用移动设备（去重）。
 
     返回 {"items": [{"id", "name", "platform": "android"|"ios", "type":
     "emulator"|"device"}], "toolchains": {...}}。工具链缺席 → 空列表 +
     toolchains 布尔（不抛错：前端展示引导安装）。子进程 argv 白名单、
-    超时 DEVICE_TIMEOUT_SECONDS、无 shell。"""
+    超时 DEVICE_TIMEOUT_SECONDS、无 shell。
+
+    iOS 模拟器补充（2026-12-22 踩坑）：flutter devices 只认 booted 模拟器
+    （flutter_tools 的 IOSSimulators 走 `simctl list devices booted`），
+    本机 flutter 3.24 的 `flutter emulators` 对 iOS 又硬编码不列出——
+    刚装完 runtime 设备全 Shutdown 时列表为空，前端误判「无设备」
+    降级 Web 壳（浏览器）。这里用 `simctl list devices available --json`
+    把未启动的模拟器也并入，预览启动时按需自动 boot。"""
     chains = toolchains()
     items: list[dict] = []
     seen: dict[str, dict] = {}
@@ -138,6 +146,9 @@ def list_devices() -> dict:
     if chains["flutter"]:
         for dev in _parse_flutter_devices(_run(["flutter", "devices", "--machine"])):
             seen[dev["id"]] = dev
+    if chains["xcodebuild"]:
+        for dev in _parse_simctl_devices(_run(["xcrun", "simctl", "list", "devices", "available", "--json"])):
+            seen.setdefault(dev["id"], dev)
     if chains["adb"]:
         for dev in _parse_adb_devices(_run(["adb", "devices", "-l"])):
             # 同一设备 adb 显示 emulator-5554，flutter 显示带 (emulator-5554) 尾注：
@@ -209,6 +220,83 @@ def _parse_flutter_devices(payload: str | None) -> list[dict]:
         dev_type = "emulator" if str(item.get("type") or "") == "emulator" else "device"
         out.append({"id": dev_id, "name": name, "platform": platform, "type": dev_type})
     return out
+
+
+def _parse_simctl_devices(payload: str | None) -> list[dict]:
+    """`xcrun simctl list devices available --json` 解析（纯函数）。
+
+    输出形如 {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-17-2": [
+    {"udid": ..., "name": ..., "isAvailable": true, "state": "Shutdown"|
+    "Booted", "deviceTypeIdentifier": ...}]}}——只收 iOS runtime（watchOS/
+    tvOS/runtime 版本号非 iOS 的跳过），Shutdown/Booted 都收（供上层按需
+    boot），type 恒为 emulator。"""
+    if not payload:
+        return []
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return []
+    devices = data.get("devices") if isinstance(data, dict) else None
+    if not isinstance(devices, dict):
+        return []
+    out: list[dict] = []
+    for runtime, entries in devices.items():
+        if not isinstance(entries, list) or ".iOS-" not in str(runtime):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            dev_id = str(item.get("udid") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not dev_id or not name or not item.get("isAvailable"):
+                continue
+            state = str(item.get("state") or "")
+            out.append({
+                "id": dev_id,
+                "name": name,
+                "platform": "ios",
+                "type": "emulator",
+                "state": state,
+            })
+    return out
+
+
+def _boot_simulator(udid: str) -> bool:
+    """按需启动 iOS 模拟器（幂等：已 booted 时 simctl 返回 0 或报
+    "already booted" 都算成功）。flutter run 不会自动 boot 关机状态的
+    模拟器（设备发现只认 booted），启动预览前由平台引导。"""
+    try:
+        proc = subprocess.run(
+            ["xcrun", "simctl", "boot", udid],  # noqa: S603 — argv 白名单
+            capture_output=True, timeout=DEVICE_TIMEOUT_SECONDS, check=False, text=True,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    if proc.returncode == 0:
+        return True
+    combined = f"{proc.stderr or ''} {proc.stdout or ''}".lower()
+    return "already booted" in combined or "state: booted" in combined
+
+
+def _wait_simulator_ready(udid: str, timeout_seconds: float = 60.0) -> bool:
+    """等模拟器 boot 完成（state 变 Booted 且 install 服务就绪）。
+
+    背景：刚 boot 的设备立即可用是假象——首个 `simctl install` 可能被
+    SIGTERM（服务未就绪，实测 2026-12-22：boot 后立刻装 app 退出码 -15，
+    稍候重试即成功）。轮询 simctl bootstatus 到 0 为止。"""
+    deadline = time.time() + timeout_seconds
+    try:
+        while time.time() < deadline:
+            proc = subprocess.run(
+                ["xcrun", "simctl", "bootstatus", udid, "-b"],  # noqa: S603 — argv 白名单
+                capture_output=True, timeout=DEVICE_TIMEOUT_SECONDS, check=False, text=True,
+            )
+            if proc.returncode == 0:
+                return True
+            time.sleep(2)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    return False
 
 
 def _parse_adb_devices(payload: str | None) -> list[dict]:

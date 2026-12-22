@@ -198,7 +198,7 @@ export function MobilePreview({
             <option value="">自动选择</option>
             {(devices?.items ?? []).map((d) => (
               <option key={d.id} value={d.id}>
-                {d.name}（{d.type === "emulator" ? "模拟器" : "真机"}）
+                {d.name}（{d.type === "emulator" ? "模拟器" : "真机"}{d.state === "Shutdown" ? " · 未启动" : ""}）
               </option>
             ))}
           </select>

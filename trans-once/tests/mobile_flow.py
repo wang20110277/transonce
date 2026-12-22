@@ -128,6 +128,53 @@ DEV001          offline
     check("adb parse skips unauthorized/offline", len(devs) == 2, str(devs))
     check("adb parse empty payload", wp._parse_adb_devices(None) == [])
 
+    # simctl 可用设备解析（含未 booted 的 iOS 模拟器——flutter devices 看不到它们）。
+    simctl_json = """{
+  "devices" : {
+    "com.apple.CoreSimulator.SimRuntime.iOS-17-2" : [
+      { "udid" : "117AB54D-2256-411B-A8A1-E0A6932B1D66", "name" : "TransGlass iPhone 14", "isAvailable" : true, "state" : "Shutdown" },
+      { "udid" : "00A17264-F7D4-488E-ACD3-812A4668BD07", "name" : "iPhone SE", "isAvailable" : false, "state" : "Shutdown" },
+      { "udid" : "FFDA4E24-496E-4FD7-8E11-820F8C1F93D5", "name" : "iPhone 15", "isAvailable" : true, "state" : "Booted" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.watchOS-10-1" : [
+      { "udid" : "00000000-0000-0000-0000-000000000001", "name" : "Apple Watch", "isAvailable" : true, "state" : "Shutdown" }
+    ]
+  }
+}"""
+    devs = wp._parse_simctl_devices(simctl_json)
+    ids = [d["id"] for d in devs]
+    check("simctl parse keeps shutdown simulator", "117AB54D-2256-411B-A8A1-E0A6932B1D66" in ids, str(devs))
+    check("simctl parse keeps booted simulator", "FFDA4E24-496E-4FD7-8E11-820F8C1F93D5" in ids, str(devs))
+    check("simctl parse drops unavailable device", "00A17264-F7D4-488E-ACD3-812A4668BD07" not in ids, str(devs))
+    check("simctl parse drops watchos runtime", all("watchos" not in str(d).lower() for d in devs) and len(devs) == 2, str(devs))
+    check("simctl parse marks all as ios emulators", all(d["platform"] == "ios" and d["type"] == "emulator" for d in devs), str(devs))
+    check("simctl parse empty payload", wp._parse_simctl_devices(None) == [])
+    check("simctl parse invalid json", wp._parse_simctl_devices("junk") == [])
+
+    # boot 幂等语义：already booted 的报错文本也算成功（模拟器已起时 simctl 返回非 0）。
+    class _Proc:
+        def __init__(self, rc, err):
+            self.returncode = rc
+            self.stderr = err
+            self.stdout = ""
+
+    with patch.object(wp.subprocess, "run", lambda argv, **kw: _Proc(0, "")):
+        check("boot returns ok on rc 0", wp._boot_simulator("117AB54D") is True)
+    with patch.object(wp.subprocess, "run", lambda argv, **kw: _Proc(149, "unable to boot device with state: already Booted")):
+        check("boot returns ok when already booted", wp._boot_simulator("117AB54D") is True)
+    with patch.object(wp.subprocess, "run", lambda argv, **kw: _Proc(1, "device not found")):
+        check("boot fails on other errors", wp._boot_simulator("117AB54D") is False)
+
+    # simctl 并入 list_devices：flutter 只见 booted 时，Shutdown 的也从 simctl 侧补进来。
+    simctl_only = """{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-17-2": [
+      {"udid": "117AB54D-2256-411B-A8A1-E0A6932B1D66", "name": "TransGlass iPhone 14", "isAvailable": true, "state": "Shutdown"}
+    ]}}"""
+    with patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": False, "xcodebuild": True}), \
+         patch.object(wp, "_run", lambda argv: "[]" if argv[0] == "flutter" else simctl_only):
+        merged = wp.list_devices()
+    ids = [d["id"] for d in merged["items"]]
+    check("simctl complements flutter with shutdown simulators", "117AB54D-2256-411B-A8A1-E0A6932B1D66" in ids, str(merged))
+
     # 合并去重：flutter 侧 emulator-5554 + adb 侧同设备 → 一条。
     with patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": True, "xcodebuild": False}), \
          patch.object(wp, "_run", lambda argv: flutter_json if argv[0] == "flutter" else adb_out):
