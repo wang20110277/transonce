@@ -557,6 +557,53 @@ def section_workspace(tenant_id: str, admin: dict, product_token: str) -> None:
         print("  · SMOKE_PROTOTYPE 未设置 — 原型生成节 SKIP")
 
 
+def section_workspace_mobile(tenant_id: str, admin: dict, product_token: str) -> None:
+    """本地工作台移动链路一节：项目类型识别 + 设备发现 + 预览契约（离线部分）。
+
+    真实 flutter run 需要宿主机 Flutter SDK + 模拟器；本节验证 REST 契约：
+    沙箱工作区（空目录）识别为 web、devices 返回列表形状（工具链缺席 →
+    空列表不报错）、mobile/status 停止态、非 flutter 项目 start 400。
+    SMOKE_FLUTTER_ROOT 指向真实 flutter 项目时加跑 start→status→stop 全链路。"""
+    print("\n[workspace-mobile]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    # 项目识别：沙箱根（空/非移动项目）→ web 低置信。
+    _, pt = call("GET", f"{base}/workspace/project-type", token=admin_token)
+    check("project-type returns web for sandbox root",
+          pt.get("form") == "web" and pt.get("studioForm") == "web", str(pt)[:120])
+
+    # 设备发现：REST 契约（工具链缺席 → 空列表 + 布尔，不 500）。
+    _, dv = call("GET", f"{base}/workspace/devices", token=admin_token)
+    check("devices returns list and toolchains", isinstance(dv.get("items"), list) and isinstance(dv.get("toolchains"), dict), str(dv)[:120])
+    chains = dv.get("toolchains") or {}
+    check("devices toolchain flags are booleans", all(isinstance(v, bool) for v in chains.values()), str(chains))
+
+    # 预览状态：未启动 → stopped（幂等、不 500）。
+    status_ms, _ = call("GET", f"{base}/workspace/mobile/status?root=", token=admin_token, expect=None)
+    # root 为空 → 400（需要本机目录），也是契约的一部分。
+    check("mobile status without root rejected", status_ms == 400, f"status {status_ms}")
+
+    # 非 flutter 目录 start → 400（pubspec 缺失）。
+    status, _ = call("POST", f"{base}/workspace/mobile/start",
+                     {"root": "/tmp", "mode": "mirror"}, token=admin_token, expect=None)
+    check("mobile start on non-flutter dir rejected", status == 400, f"status {status}")
+
+    # 真实链路（可选）：SMOKE_FLUTTER_ROOT 指向 flutter 项目时全闭环。
+    flutter_root = os.getenv("SMOKE_FLUTTER_ROOT")
+    if flutter_root and chains.get("flutter"):
+        _, started = call("POST", f"{base}/workspace/mobile/start",
+                          {"root": flutter_root, "mode": "web"}, token=admin_token, timeout=120, expect=None)
+        check("flutter start accepted (web mode)", started.get("status") in ("starting", "installing", "running"), str(started)[:120])
+        _, stopped = call("POST", f"{base}/workspace/mobile/stop", {"root": flutter_root},
+                          token=admin_token, timeout=30)
+        check("flutter stop returns stopped", stopped.get("status") == "stopped", str(stopped)[:120])
+    elif flutter_root:
+        print("  · 宿主机无 flutter 工具链 — 真实链路 SKIP")
+    else:
+        print("  · SMOKE_FLUTTER_ROOT 未设置 — 真实预览链路 SKIP")
+
+
 def section_workspace_ssh(tenant_id: str, admin: dict, product_token: str) -> None:
     """本地工作台 SSH 远程一节：主机 CRUD + 会话帧协议（离线可达的部分）。
 
@@ -1976,6 +2023,7 @@ def main() -> int:
     if only == "workspace":
         section_workspace(tenant_id, admin, product_token)
         section_workspace_ssh(tenant_id, admin, product_token)
+        section_workspace_mobile(tenant_id, admin, product_token)
         return _summary()
     if only == "jenkins":
         section_jenkins_ci(tenant_id, admin, product_token)

@@ -1282,21 +1282,29 @@ def _proto_root(ctx: TenantContext, workdir: str = ""):
 def _handle_runserver(
     ctx: TenantContext, message: str, workdir: str = "",
 ) -> tuple[str, dict]:
-    """runserver 意图：聊天直接驱动本地工作台的 dev server（Stitch 式手感）。
+    """runserver 意图：聊天直接驱动本地工作台的预览进程（Stitch 式手感）。
 
-    「启动并预览/跑起来」→ workspace_dev.start（平台托管的进程：预览区直连
-    渲染 + HMR，生命周期随后端）；「停掉服务器」→ stop。必须挂在对话工作
-    目录上（root 白名单锚定）——没有目录时给明确指引而不是自己起一次性进程。
-    启动后 starting → 前端轮询 status 翻 running 即渲染（预览页签自动切换由
-    action_result 驱动）。"""
-    import workspace_dev
+    Web 项目（package.json）→ workspace_dev（npm dev server）；Flutter/
+    Android/iOS 项目 → workspace_mobile（flutter run 设备镜像或 Web 壳）。
+    「启动并预览/跑起来」→ start（平台托管的进程，生命周期随后端）；
+    「停掉服务器」→ stop（两类都停）。必须挂在对话工作目录上（root 白名单
+    锚定）——没有目录时给明确指引而不是自己起一次性进程。启动后 starting
+    → 前端轮询 status 翻 running 即渲染（预览页签自动切换由 action_result
+    驱动）。"""
+    import workspace_project
 
     action = "stop" if any(k in message for k in _RUNSERVER_STOP_KEYS) else "start"
     if not workdir or not os.path.isabs(workdir):
-        raise ValueError("运行 dev server 需要先选择本机工作目录——点对话区左上角「选目录」指向项目根目录（含 package.json）")
+        raise ValueError("运行预览需要先选择本机工作目录——点对话区左上角「选目录」指向项目根目录")
     base = workspace_fs.resolve_local_workdir(workdir)
     if base is None:
         raise ValueError("工作目录不在允许范围内，请重新选择")
+
+    project = workspace_project.detect_project_type(base)
+    if project["form"] in ("flutter", "android", "ios"):
+        return _handle_mobile_runserver(ctx, message, base, project)
+
+    import workspace_dev
 
     if action == "stop":
         result = workspace_dev.stop(base)
@@ -1353,6 +1361,95 @@ def _handle_runserver(
         "status": result["status"],
         "port": result.get("port"),
     }
+
+
+def _handle_mobile_runserver(
+    ctx: TenantContext, message: str, base, project: dict,
+) -> tuple[str, dict]:
+    """移动项目（Flutter/Android/iOS）的「启动并预览」：flutter run 链路。
+
+    设备选择：偏好里记住的 > 第一个在线模拟器 > 第一个真机；宿主机无移动
+    工具链或无设备 → 自动降级 Web 壳（flutter run -d chrome，L2 预览）。
+    依赖缺口（.dart_tool 缺失 / pubspec 变更）→ 自动 flutter pub get（对齐
+    Web 链路的 npm install 闭环）。action_result 用 kind=mobilepreview 区分
+    （前端 MobilePreview 面板接手渲染）。"""
+    import workspace_mobile
+    import workspace_project
+
+    action = "stop" if any(k in message for k in _RUNSERVER_STOP_KEYS) else "start"
+    if action == "stop":
+        workspace_mobile.stop(base)
+        log_activity(ctx, "workspace.dev_stopped_by_chat", {"workdir": str(base)})
+        return (
+            "移动预览已停止。需要再跑起来时说「启动并预览」即可。",
+            {"kind": "mobilepreview", "status": "stopped", "port": None},
+        )
+
+    devices = workspace_project.list_devices()
+    chains = devices["toolchains"]
+    items = devices["items"]
+    # 设备优先级：模拟器 > 真机（预览场景模拟器最稳）；iOS 只在 xcodebuild 在。
+    preferred = None
+    emulators = [d for d in items if d["type"] == "emulator"]
+    physical = [d for d in items if d["type"] == "device"]
+    ios_available = chains.get("xcodebuild")
+    candidates = [d for d in (emulators or physical) if ios_available or d["platform"] == "android"]
+    if candidates:
+        preferred = candidates[0]
+
+    if not chains.get("flutter"):
+        raise ValueError(
+            "该目录是移动项目，但宿主机未安装 flutter 命令——请先安装 Flutter SDK "
+            "（https://docs.flutter.dev/get-started/install/macos），或改用终端页签手动运行。"
+        )
+
+    if preferred is None:
+        # 无在线设备 → Web 壳降级（L2）：flutter run -d chrome。
+        result = workspace_mobile.start(base, "web", None)
+        level = "L2"
+        device_desc = "Flutter Web 预览"
+    else:
+        result = workspace_mobile.start(base, "mirror", preferred["id"])
+        level = "L1"
+        device_desc = f"{preferred['name']}（{'模拟器' if preferred['type'] == 'emulator' else '真机'}）"
+
+    log_activity(ctx, "workspace.mobile_preview_started_by_chat", {
+        "workdir": str(base), "mode": "web" if level == "L2" else "mirror",
+        "deviceId": preferred["id"] if preferred else None,
+        "status": result.get("status"),
+    })
+    action_result = {
+        "kind": "mobilepreview",
+        "status": result.get("status"),
+        "mode": "web" if level == "L2" else "mirror",
+        "deviceId": preferred["id"] if preferred else None,
+        "form": project["form"],
+        "level": level,
+    }
+
+    if result.get("status") == "installing":
+        reply = (
+            f"检测到 Flutter 依赖未就绪，正在自动安装（flutter pub get，冷装可能需要几分钟）：{result.get('reason') or '依赖未就绪'}\n"
+            "安装完成后会自动启动预览——右侧「预览」页签就绪后自动渲染，无需重复发指令。"
+        )
+        return reply, action_result
+    if result.get("status") == "stopped" and result.get("returnCode") is not None:
+        raise ValueError(
+            f"移动预览启动失败（exit {result['returnCode']}）：\n{result.get('logTail') or '（无输出）'}"
+        )
+    if result.get("status") == "running":
+        reply = (
+            f"移动预览已就绪——正在 {device_desc} 上运行，右侧「预览」页签正在渲染（{level} 镜像预览）。"
+            + ("改代码保存即热重载（hot reload）。" if level == "L1" else "改代码保存即自动刷新。")
+            + "说「停掉服务器」可随时停止。"
+        )
+    else:
+        reply = (
+            f"正在 {device_desc} 上启动移动预览（首次编译可能需要一两分钟）——右侧「预览」页签就绪后自动渲染，"
+            "说「停掉服务器」可随时停止。"
+        )
+    action_result["status"] = result.get("status")
+    return reply, action_result
 
 QUESTION_HINTS = (
     "怎么", "如何", "是什么", "为什么", "能否", "是否可以", "介绍", "说明",

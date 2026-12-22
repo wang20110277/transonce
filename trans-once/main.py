@@ -48,6 +48,10 @@ async def lifespan(app: FastAPI):
     import workspace_dev
 
     workspace_dev.stop_all()
+    # 移动预览（flutter run）同理：进程组 + 帧泵一并回收。
+    import workspace_mobile
+
+    workspace_mobile.stop_all()
     # 终端 PTY 同理：lifespan 退出时杀掉全部会话（幂等）。
     import workspace_terminal
 

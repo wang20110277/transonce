@@ -756,6 +756,47 @@ export type DevServerStatus = {
   reason?: string | null;
 };
 
+/** 工作目录技术栈识别（Studio 形态自动切换依据，纯磁盘证据）。 */
+export type ProjectTypeInfo = {
+  /** web | flutter | android | ios | rn（rn 暂按 web 形态处理）。 */
+  form: "web" | "flutter" | "android" | "ios" | "rn";
+  /** Studio 面板形态：flutter/android → android；ios → ios；其余 web。 */
+  studioForm: "web" | "android" | "ios";
+  confidence: "high" | "low";
+  evidence: string[];
+  suggestedCommand: string;
+};
+
+/** 移动设备信息（flutter devices + adb devices 合并去重）。 */
+export type MobileDeviceInfo = {
+  id: string;
+  name: string;
+  platform: "android" | "ios" | "unknown";
+  type: "emulator" | "device";
+};
+
+export type DeviceList = {
+  items: MobileDeviceInfo[];
+  toolchains: { flutter: boolean; adb: boolean; xcodebuild: boolean };
+};
+
+/** 移动预览运行状态（flutter run：镜像模式或 Web 壳）。 */
+export type MobilePreviewStatus = {
+  status: "installing" | "starting" | "running" | "stopped";
+  /** mirror = 设备镜像（L1）；web = Flutter Web 壳（L2）；stopped 后为 null。 */
+  mode: "mirror" | "web" | null;
+  port: number | null;
+  pid: number | null;
+  command: string | null;
+  ready: boolean;
+  returnCode: number | null;
+  logTail: string | null;
+  reason?: string | null;
+  deviceId: string | null;
+  /** 镜像模式累计帧数（>0 即 running）。 */
+  frames: number;
+};
+
 /** 终端会话信息（后端持有 PTY/SSH channel；视图可拆卸重接同一个活 shell）。 */
 export type TerminalSessionInfo = {
   id: string;

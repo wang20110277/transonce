@@ -12,6 +12,8 @@ import { GitPanel } from "../components/workbench/GitPanel";
 import { DiffView, type DiffTarget } from "../components/workbench/DiffView";
 import { Editor } from "../components/workbench/Editor";
 import { Preview } from "../components/workbench/Preview";
+import { MobilePreview } from "../components/workbench/MobilePreview";
+import { FormSwitcher, type StudioForm } from "../components/workbench/FormSwitcher";
 import { TerminalPanel } from "../components/workbench/TerminalPanel";
 import { SshPanel, SshHostListPanel } from "../components/workbench/SshPanel";
 import { api } from "../services/api";
@@ -34,6 +36,11 @@ export function LocalWorkbench({
   const session = useChatSession(tid);
   const { conversations, activeId, agent, newConversation, openConversation, refreshConversations, removeConversation, workdir, setWorkdir } = session;
   const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal" | "ssh">("editor");
+  // Studio 工作台形态（Web / Android / iOS）：按项目识别自动切 + 手动覆盖
+  // （FormSwitcher 持久化）。只影响预览面板，编辑器/终端/git 不动。
+  const [form, setForm] = useState<StudioForm>("web");
+  // 移动预览激活信号（聊天「启动并预览」→ mobilepreview 动作 → +1）。
+  const [mobileActivateKey, setMobileActivateKey] = useState(0);
   // diff 页签目标：单提交文件 diff 或 两提交间比较（Git 面板触发）。
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   // 文件树「历史」按钮 → GitPanel 打开文件提交历史（一次性请求）。
@@ -414,6 +421,15 @@ export function LocalWorkbench({
               setTab("preview");
               setDevActivateKey((k) => k + 1);
             }
+            // 移动预览（Flutter/Android/iOS 项目的「启动并预览」）：切预览
+            // 页签 + 形态自动切到设备平台 + MobilePreview 拉运行状态。
+            if (result.kind === "mobilepreview") {
+              const platform = typeof result.form === "string" ? (result.form as string) : "";
+              if (platform === "ios") setForm("ios");
+              else if (platform === "flutter" || platform === "android") setForm("android");
+              setTab("preview");
+              setMobileActivateKey((k) => k + 1);
+            }
             // writefile 动作：Agent 生成的文档真实落盘 → 刷新文件树并打开编辑。
             if (result.kind === "file" && typeof result.path === "string") {
               setRefreshKey((k) => k + 1);
@@ -462,6 +478,8 @@ export function LocalWorkbench({
         <div className="h-16 px-4 flex items-center gap-3 border-b shrink-0">
           <Monitor className="w-4 h-4 text-muted-foreground" />
           <p className="text-sm font-semibold">Studio 工作台</p>
+          {/* 工作台形态切换（Web/Android/iOS）：按项目识别自动 + 手动覆盖 */}
+          <FormSwitcher tid={tid ?? ""} root={workdir || null} form={form} onChange={setForm} />
           <div className="flex-1" />
           <div className="flex items-center rounded-lg border p-0.5 text-xs">
             <button
@@ -637,7 +655,11 @@ export function LocalWorkbench({
               （活动栏）只放主机列表，点击主机登录 → 会话渲染在这里；
               visible 由 tab 门闸（隐藏时连接照活、轮询停）。 */}
           <SshPanel tid={tid ?? ""} visible={tab === "ssh"} hidden={tab !== "ssh"} />
-          <Preview hidden={tab !== "preview"} tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
+          {/* 预览页签区：按 Studio 形态渲染（Web → Preview；Android/iOS →
+              MobilePreview），两组件都常驻 keep-alive——hidden 切走不卸载
+              （运行中的预览进程、iframe、帧缓存全保留）。 */}
+          <Preview hidden={tab !== "preview" || form !== "web"} tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
+          <MobilePreview hidden={tab !== "preview" || form === "web"} tid={tid ?? ""} root={workdir || null} activateKey={mobileActivateKey} />
         </div>
       </section>
       )}

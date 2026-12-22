@@ -12,14 +12,18 @@ workspace_fs 消毒锚定，ValueError 统一转 400。
 import asyncio
 import os
 from pathlib import Path
+from urllib.parse import quote as _urlquote
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import Response
 
 import serializers
 import storage
 import workspace_dev
 import workspace_fs
 import workspace_git
+import workspace_mobile
+import workspace_project
 import workspace_publish
 import workspace_ssh
 import workspace_terminal
@@ -28,6 +32,11 @@ from deps import get_current_user, load_tenant_context, log_activity
 from security import decrypt_secret, encrypt_secret
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}", tags=["workspace"])
+
+
+def _q(value: str | None) -> str:
+    """URL 查询参数转义（frame URL 拼接用）。"""
+    return _urlquote(value or "", safe="")
 
 
 def _bad_request(exc: ValueError) -> HTTPException:
@@ -582,6 +591,128 @@ def dev_logs(
     load_tenant_context(user, tenant_id)
     base = _resolve_local_root(tenant_id, user, root)
     return workspace_dev.logs(base)
+
+
+# --- 移动预览（Studio Android/iOS 形态：项目识别 / 设备发现 / 预览进程） ------
+#
+# 与 dev server 并列的移动链路：Flutter 项目 flutter run（设备镜像或 Web 壳）。
+# 端点语义与 dev/* 对齐（start 幂等 / status 轮询 / stop 可停 / logs 诊断）。
+
+
+@router.get("/workspace/project-type")
+def project_type(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """工作目录的技术栈识别（Studio 形态自动切换的依据，纯磁盘证据）。"""
+    load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, user, root)
+    return workspace_project.detect_project_type(base)
+
+
+@router.get("/workspace/devices")
+def devices(
+    tenant_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """宿主机在线移动设备（flutter devices + adb devices 合并去重）。
+
+    工具链缺席 → 200 + 空列表 + toolchains 布尔（前端展示引导安装）。"""
+    load_tenant_context(user, tenant_id)
+    return workspace_project.list_devices()
+
+
+@router.post("/workspace/mobile/start")
+def mobile_start(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    """启动移动预览（flutter run：mirror = 设备镜像 / web = Web 壳）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    mode = (body.get("mode") or "mirror").strip()
+    device_id = (body.get("deviceId") or "").strip() or None
+    try:
+        result = workspace_mobile.start(base, mode, device_id)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.mobile_preview_started", {
+        "workdir": str(base), "mode": mode, "deviceId": device_id,
+        "status": result.get("status"),
+    })
+    return result
+
+
+@router.get("/workspace/mobile/status")
+def mobile_status(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    return workspace_mobile.status(base)
+
+
+@router.post("/workspace/mobile/stop")
+def mobile_stop(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    result = workspace_mobile.stop(base)
+    log_activity(ctx, "workspace.mobile_preview_stopped", {"workdir": str(base)})
+    return result
+
+
+@router.get("/workspace/mobile/logs")
+def mobile_logs(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    return workspace_mobile.logs(base)
+
+
+@router.get("/workspace/mobile/frame")
+def mobile_frame(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    t: float = Query(default=0),
+    user: dict = Depends(get_current_user),
+):
+    """最新一帧（PNG）——前端 <img> 拉取（frame-wait 长轮询返回的 URL）。
+
+    t 仅作缓存破坏参数。带 Authorization 的 fetch 拉帧后转 blob URL 渲染。"""
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    frame = workspace_mobile.latest_frame(base)
+    if frame is None:
+        raise HTTPException(404, "暂无可用帧（预览未启动或尚未出图）")
+    return Response(content=frame, media_type="image/png")
+
+
+@router.get("/workspace/mobile/frame-wait")
+async def mobile_frame_wait(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    wait: float = Query(default=8.0, ge=0.0, le=15.0),
+    user: dict = Depends(get_current_user),
+):
+    """等待下一帧（长轮询帧泵出口）：有帧或超时返回。
+
+    返回 {"frameUrl": ...}（前端带认证 fetch 该 URL）或 {"timeout": true}。"""
+    import time as _time
+
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    deadline = _time.time() + wait
+    while _time.time() < deadline:
+        if workspace_mobile.status(base).get("status") == "stopped":
+            return {"stopped": True}
+        frame = workspace_mobile.latest_frame(base)
+        if frame is not None:
+            return {"frameUrl": f"/api/tenants/{tenant_id}/workspace/mobile/frame?root={_q(root)}&t={_time.time()}"}
+        await asyncio.sleep(0.5)
+    return {"timeout": True}
 
 
 # --- 终端（本地工作台「终端」页签——PTY 会话 + 帧式长轮询） --------------------

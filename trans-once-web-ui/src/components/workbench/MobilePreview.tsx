@@ -1,0 +1,353 @@
+// 移动预览面板（Studio Android/iOS 形态的「预览」页签）。
+//   L1 设备镜像：后端 flutter run -d <id> + adb/simctl 拍帧，前端带认证
+//   fetch 拉帧转 blob URL 渲染（长轮询 frame-wait 逐帧刷新）；
+//   L2 Web 壳：flutter run -d chrome 的端口直连 iframe（复用 Preview 的
+//   运行模式渲染方式）。
+// 视口壳：iPhone（390×844 / 19.5:9 圆角刘海）与 Pixel（412×915）两档 CSS
+// 壳——只包镜像画面与 iframe，不影响帧拉取节奏。
+// keep-alive：hidden 切走时停轮询定时器，预览进程与已拉帧保留。
+import { useEffect, useRef, useState } from "react";
+import { Eye, Loader2, Play, RefreshCw, Smartphone, Square, Terminal } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { api } from "../../services/api";
+import type { DeviceList, MobilePreviewStatus } from "../../types";
+
+const PHONE_SHELLS = {
+  ios: { w: 390, h: 844, label: "iPhone" },
+  android: { w: 412, h: 915, label: "Pixel" },
+} as const;
+
+export function MobilePreview({
+  tid,
+  root,
+  activateKey = 0,
+  hidden = false,
+}: {
+  tid: string;
+  /** 本机工作目录（绝对路径，经后端白名单锚定）。 */
+  root: string | null;
+  /** 聊天「启动并预览」（mobilepreview 动作）激活信号。 */
+  activateKey?: number;
+  hidden?: boolean;
+}) {
+  const [status, setStatus] = useState<MobilePreviewStatus | null>(null);
+  const [devices, setDevices] = useState<DeviceList | null>(null);
+  const [deviceId, setDeviceId] = useState<string>("");
+  const [mode, setMode] = useState<"mirror" | "web">("mirror");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [shell, setShell] = useState<"ios" | "android">("android");
+  const [showLog, setShowLog] = useState(false);
+  const statusRef = useRef<MobilePreviewStatus | null>(null);
+  const frameSeq = useRef(0);
+  statusRef.current = status;
+
+  // root 变化（切对话/工作目录）时复位运行状态。
+  useEffect(() => {
+    setStatus(null);
+    setError(null);
+    setFrameUrl(null);
+    setDevices(null);
+    setShowLog(false);
+  }, [tid, root]);
+
+  // 设备列表（挂载 + 每 30s 刷新——插拔模拟器可发现）。
+  useEffect(() => {
+    if (!tid) return;
+    let alive = true;
+    const load = () => api.workspace.devices(tid).then((d) => {
+      if (!alive) return;
+      setDevices(d);
+      setDeviceId((cur) => cur || d.items[0]?.id || "");
+    }).catch(() => {});
+    load();
+    const timer = setInterval(load, 30000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [tid]);
+
+  // 聊天驱动激活：拉一次状态（starting/installing 则进入轮询）。
+  useEffect(() => {
+    if (!tid || !root || activateKey === 0) return;
+    api.workspace.mobileStatus(tid, root).then(setStatus).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activateKey]);
+
+  // starting/installing 期间轮询状态（running 翻转即开始拉帧）。
+  useEffect(() => {
+    if (hidden || !tid || !root) return;
+    if (!status || (status.status !== "starting" && status.status !== "installing")) return;
+    const timer = setInterval(() => {
+      api.workspace.mobileStatus(tid, root).then(setStatus).catch(() => {});
+    }, status.status === "installing" ? 3000 : 2000);
+    return () => clearInterval(timer);
+  }, [tid, root, status?.status, hidden]);
+
+  // running 健康巡检（进程被 kill → 翻 stopped）+ 镜像帧拉取。
+  useEffect(() => {
+    if (hidden || !tid || !root) return;
+    if (!status || status.status !== "running") return;
+    if (status.mode === "web") {
+      // Web 壳：iframe 直连端口，只做低频健康巡检。
+      const timer = setInterval(() => {
+        api.workspace.mobileStatus(tid, root).then((s) => {
+          if (statusRef.current?.status === "running" && s.status !== "running") setStatus(s);
+        }).catch(() => {});
+      }, 8000);
+      return () => clearInterval(timer);
+    }
+    // 镜像模式：长轮询等帧 → 拉帧渲染（帧泵在后端，前端只是消费者）。
+    let alive = true;
+    let objectUrl: string | null = null;
+    const pump = async () => {
+      while (alive) {
+        try {
+          const r = await api.workspace.mobileFrameWait(tid, root, 8);
+          if (!alive) return;
+          if (r.stopped) {
+            setStatus((s) => (s ? { ...s, status: "stopped" } : s));
+            return;
+          }
+          if (r.timeout) continue;
+          const url = await api.workspace.mobileFrame(tid, root);
+          if (!alive) { if (url) URL.revokeObjectURL(url); return; }
+          if (url) {
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+            objectUrl = url;
+            frameSeq.current += 1;
+            setFrameUrl(url);
+          }
+        } catch {
+          if (!alive) return;
+          await new Promise((res) => setTimeout(res, 2000));
+        }
+      }
+    };
+    void pump();
+    return () => {
+      alive = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tid, root, status?.status, status?.mode, hidden]);
+
+  const start = () => {
+    if (!tid || !root || busy) return;
+    setBusy(true);
+    setError(null);
+    api.workspace.mobileStart(tid, root, mode, deviceId || undefined)
+      .then(setStatus)
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(false));
+  };
+
+  const stop = () => {
+    if (!tid || !root || busy) return;
+    setBusy(true);
+    setError(null);
+    api.workspace.mobileStop(tid, root)
+      .then((s) => { setStatus(s); setFrameUrl(null); })
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(false));
+  };
+
+  const running = status?.status === "running";
+  const pending = status?.status === "starting" || status?.status === "installing";
+  const webUrl = running && status?.mode === "web" && status.port != null ? `http://127.0.0.1:${status.port}/` : null;
+  const shellSpec = PHONE_SHELLS[shell];
+  const defaultDevice = devices?.items.find((d) => d.id === deviceId) ?? null;
+
+  return (
+    <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
+      {/* 工具行：状态 + 模式/设备选择 + 运行/停止 */}
+      <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0 flex-wrap">
+        {running ? <Play className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : pending ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Smartphone className="w-3.5 h-3.5 text-muted-foreground shrink-0" />}
+        <p className="text-xs font-medium truncate flex-1 min-w-[80px]" title={root ?? ""}>
+          {running
+            ? status?.mode === "web" ? "Flutter Web 预览" : `设备镜像 · ${defaultDevice?.name ?? status?.deviceId ?? ""}`
+            : pending ? "移动预览启动中…" : "移动预览"}
+          {running && <span className="text-muted-foreground font-normal">（{status?.mode === "web" ? "L2 Web 壳" : "L1 镜像"}）</span>}
+        </p>
+        {/* 模式切换：镜像（默认）/ Web 壳——未运行时可切 */}
+        {!running && !pending && (
+          <div className="flex items-center rounded-lg border p-0.5 text-xs shrink-0">
+            <button
+              onClick={() => setMode("mirror")}
+              className={`rounded-md px-2 py-1 transition-colors ${mode === "mirror" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              title="在设备/模拟器上运行并镜像屏幕"
+            >
+              镜像
+            </button>
+            <button
+              onClick={() => setMode("web")}
+              className={`rounded-md px-2 py-1 transition-colors ${mode === "web" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              title="无设备时用 Flutter Web 预览（降级）"
+            >
+              Web 壳
+            </button>
+          </div>
+        )}
+        {/* 设备下拉（镜像模式） */}
+        {!running && !pending && mode === "mirror" && (
+          <select
+            value={deviceId}
+            onChange={(e) => setDeviceId(e.target.value)}
+            className="h-6 max-w-[150px] rounded-md border bg-background px-1.5 text-[11px] outline-none shrink-0"
+            title="选择目标设备"
+          >
+            <option value="">自动选择</option>
+            {(devices?.items ?? []).map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}（{d.type === "emulator" ? "模拟器" : "真机"}）
+              </option>
+            ))}
+          </select>
+        )}
+        {/* 视口壳切换（iOS/Android 外观） */}
+        <div className="flex items-center rounded-lg border p-0.5 text-xs shrink-0">
+          <button
+            onClick={() => setShell("ios")}
+            className={`rounded-md px-2 py-1 transition-colors ${shell === "ios" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            title="iPhone 壳 390×844"
+          >
+            iPhone
+          </button>
+          <button
+            onClick={() => setShell("android")}
+            className={`rounded-md px-2 py-1 transition-colors ${shell === "android" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            title="Pixel 壳 412×915"
+          >
+            Pixel
+          </button>
+        </div>
+        {running ? (
+          <Button
+            variant="ghost" size="sm" className="h-6 px-2 text-[11px] text-rose-500 hover:text-rose-600 shrink-0"
+            disabled={busy}
+            title="停止移动预览（flutter run 进程）"
+            onClick={stop}
+          >
+            {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Square className="w-3 h-3" />}
+            停止
+          </Button>
+        ) : (
+          <Button
+            variant="ghost" size="sm" className="h-6 px-2 text-[11px] shrink-0"
+            disabled={!tid || !root || busy || pending}
+            title={root ? "flutter run 启动移动预览" : "先在左上角选择本机工作目录"}
+            onClick={start}
+          >
+            {busy || pending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+            {pending ? (status?.status === "installing" ? "装依赖中…" : "启动中…") : "运行"}
+          </Button>
+        )}
+        {running && (
+          <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0" title="启动日志" onClick={() => setShowLog((v) => !v)}>
+            <Terminal className="w-3.5 h-3.5" />
+          </Button>
+        )}
+      </div>
+
+      {/* 工具链引导（flutter/adb 均缺席时） */}
+      {devices && !devices.toolchains.flutter && (
+        <div className="mx-2 my-1 text-[10px] text-amber-600 dark:text-amber-400 bg-amber-500/10 rounded px-2 py-1">
+          宿主机未安装 flutter 命令——镜像预览需要 Flutter SDK；已装时可勾选「Web 壳」用浏览器预览。
+        </div>
+      )}
+
+      {error && <div className="mx-2 my-1 text-[10px] text-destructive bg-destructive/10 rounded px-2 py-1 whitespace-pre-wrap">{error}</div>}
+
+      {status?.status === "installing" && (
+        <div className="mx-2 my-1 text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1 flex items-center gap-1.5">
+          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+          <span>{status.reason || "依赖未就绪"}，正在自动安装（flutter pub get，冷装可能需要几分钟），装完自动启动…</span>
+        </div>
+      )}
+
+      {status?.status === "starting" && (
+        <div className="mx-2 my-1 text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1 flex items-center gap-1.5">
+          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+          <span>正在启动移动预览（首次编译可能需要一两分钟）…</span>
+        </div>
+      )}
+
+      {showLog && running && <MobileLog tid={tid} root={root ?? ""} />}
+
+      {/* 渲染区 */}
+      <div className="flex-1 min-h-0 overflow-auto bg-zinc-100 dark:bg-zinc-900 flex items-center justify-center">
+        {!root ? (
+          <div className="flex flex-col items-center gap-2 text-muted-foreground">
+            <Smartphone className="w-10 h-10 text-muted-foreground/40" />
+            <p className="text-sm">选择本机工作目录后可运行移动预览</p>
+            <p className="text-xs text-muted-foreground/70">对话区左上角「选目录」→ 指向 Flutter 项目根（含 pubspec.yaml）</p>
+          </div>
+        ) : running && status?.mode === "web" && webUrl ? (
+          /* L2 Web 壳：iframe 直连 flutter web-dev-server（同 Preview 运行模式）。 */
+          <div className="w-full h-full bg-white">
+            <iframe
+              title="mobile-web-preview"
+              sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+              src={webUrl}
+              className="w-full h-full"
+            />
+          </div>
+        ) : running && status?.mode === "mirror" ? (
+          /* L1 镜像：手机壳容器包帧图。 */
+          <div
+            className={`my-6 relative bg-zinc-900 border-[10px] ${shell === "ios" ? "rounded-[2.2rem]" : "rounded-[1.4rem]"} border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0`}
+            style={{ width: shellSpec.w, height: shellSpec.h, maxWidth: "100%" }}
+          >
+            {frameUrl ? (
+              <img key={frameSeq.current} src={frameUrl} alt="设备屏幕镜像" className="w-full h-full object-cover" />
+            ) : (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-zinc-400">
+                <Eye className="w-8 h-8 text-zinc-600" />
+                <p className="text-xs">等待首帧…</p>
+              </div>
+            )}
+            {shell === "ios" && (
+              <div className="absolute top-1.5 left-1/2 -translate-x-1/2 w-24 h-5 bg-zinc-900 rounded-full" />
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-2 text-muted-foreground">
+            <Smartphone className="w-10 h-10 text-muted-foreground/40" />
+            <p className="text-sm">点「运行」在设备或 Web 壳上预览 Flutter 应用</p>
+            <p className="text-xs text-muted-foreground/70">
+              {devices?.items.length
+                ? `已发现 ${devices.items.length} 台在线设备（${devices.items[0].name} 等）`
+                : "未发现在线设备——可改用「Web 壳」预览"}
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** flutter run 启动日志面板（点「终端」图标展开）。 */
+function MobileLog({ tid, root }: { tid: string; root: string }) {
+  const [log, setLog] = useState<string>("");
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!tid || !root) return;
+    api.workspace.mobileLogs(tid, root)
+      .then((r) => setLog(r.log || "（暂无输出）"))
+      .catch(() => setLog("（日志拉取失败）"));
+  }, [tid, root, tick]);
+  return (
+    <div className="mx-2 my-1 border rounded-md bg-zinc-950 text-zinc-200 overflow-hidden shrink-0">
+      <div className="flex items-center gap-1.5 px-2 py-1 border-b border-zinc-800">
+        <Terminal className="w-3 h-3 text-zinc-500" />
+        <span className="text-[10px] font-mono text-zinc-400 flex-1">flutter run 输出</span>
+        <button className="text-[10px] text-zinc-500 hover:text-zinc-200" onClick={() => setTick((t) => t + 1)}>刷新</button>
+      </div>
+      <pre className="px-2 py-1.5 text-[10px] font-mono whitespace-pre-wrap max-h-40 overflow-auto">{log}</pre>
+    </div>
+  );
+}
+
+/** 空态图标导出（MobilePreview 未挂载时 LocalWorkbench 可用）。 */
+export function MobilePreviewIcon() {
+  return <Smartphone className="w-4 h-4" />;
+}

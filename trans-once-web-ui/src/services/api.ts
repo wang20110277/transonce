@@ -8,6 +8,7 @@ import type {
   JenkinsConnection, JenkinsJob, IntegrationsSummary, StorageEndpointView,
   TerminalSessionInfo, TerminalFrame, SshHost, SshHostInput,
   PrometheusEndpointView, PromSample, PromSeries, PromTarget, PromSyncResult,
+  ProjectTypeInfo, DeviceList, MobilePreviewStatus,
 } from "../types";
 
 const BASE = "/api";
@@ -379,6 +380,31 @@ export const api = {
       post<DevServerStatus>(`${T(tid)}/workspace/dev/stop`, { root }),
     devLogs: (tid: string, root: string) =>
       get<{ log: string; port: number | null; status: string }>(`${T(tid)}/workspace/dev/logs?root=${encodeURIComponent(root)}`),
+    // 移动工作台：项目类型识别（Studio 形态自动切换）+ 设备发现。
+    projectType: (tid: string, root?: string) =>
+      get<ProjectTypeInfo>(`${T(tid)}/workspace/project-type${root ? `?root=${encodeURIComponent(root)}` : ""}`),
+    devices: (tid: string) =>
+      get<DeviceList>(`${T(tid)}/workspace/devices`),
+    // 移动预览（flutter run）：启动/状态/停止/日志 + 帧长轮询。
+    mobileStart: (tid: string, root: string, mode: "mirror" | "web", deviceId?: string) =>
+      post<MobilePreviewStatus>(`${T(tid)}/workspace/mobile/start`, { root, mode, deviceId }),
+    mobileStatus: (tid: string, root: string) =>
+      get<MobilePreviewStatus>(`${T(tid)}/workspace/mobile/status?root=${encodeURIComponent(root)}`),
+    mobileStop: (tid: string, root: string) =>
+      post<MobilePreviewStatus>(`${T(tid)}/workspace/mobile/stop`, { root }),
+    mobileLogs: (tid: string, root: string) =>
+      get<{ log: string; port: number | null; status: string }>(`${T(tid)}/workspace/mobile/logs?root=${encodeURIComponent(root)}`),
+    mobileFrameWait: (tid: string, root: string, wait = 8) =>
+      get<{ frameUrl?: string; timeout?: boolean; stopped?: boolean }>(
+        `${T(tid)}/workspace/mobile/frame-wait?root=${encodeURIComponent(root)}&wait=${wait}`),
+    /** 拉帧（带认证）：返回 blob 供 <img> 渲染（URL.createObjectURL）。 */
+    mobileFrame: async (tid: string, root: string): Promise<string | null> => {
+      const token = getToken();
+      const url = `${BASE}/api/tenants/${tid}/workspace/mobile/frame?root=${encodeURIComponent(root)}&t=${Date.now()}`;
+      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) return null;
+      return URL.createObjectURL(await res.blob());
+    },
     // 终端（PTY 会话 + 帧式长轮询；帧语义参考 sidebar 宿主终端服务）。
     terminalList: (tid: string) =>
       get<{ items: TerminalSessionInfo[]; maxSessions: number }>(`${T(tid)}/workspace/terminals`),

@@ -1,0 +1,442 @@
+"""研发工作台「移动预览」层——flutter run 进程托管 + 屏幕镜像帧泵。
+
+与 workspace_dev.py（Node dev server）并列的移动链路：选定工作目录是
+Flutter / Android 项目时，后端拉起 `flutter run -d <deviceId>`（或
+`flutter run -d chrome --web-port` 降级 Web 壳），预览区渲染：
+
+- L1 真机/模拟器镜像：Android 侧 `adb exec-out screencap -p` 循环拍帧
+  （1–4 fps 起步，够「确认界面长相」），MJPEG 流推给前端 `<img>` 直连；
+- L2 Web 壳预览：flutter 的 web-dev-server 监听端口（日志解析发现，
+  预览区 iframe 直连——复用 workspace_dev 的端口发现思路）。
+
+设计要点（对齐 workspace_dev）：
+- 每工作目录一个预览进程（key = 锚定后的绝对路径），重复启动幂等返回；
+- 依赖缺口（.dart_tool 缺失 / pubspec.lock 与 pubspec.yaml 时间戳不一致）
+  → 后台 `flutter pub get`，状态 installing，装完 status 自动拉起；
+- 启动命令白名单（flutter run 形态），argv 列表拼接无 shell 插值；
+- stop 单停、stop_all 供 lifespan 关停——进程是 uvicorn 子进程必须回收；
+- 帧泵是 daemon 线程 + 环形缓冲（最新一帧优先，慢消费者不堆积）。
+
+纯本地能力：本模块不含 HTTP / 租户语义，ValueError 是非法输入的唯一出口
+（由路由层转 400）。
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+# 允许的启动形态（前端传 mode：mirror = 设备镜像；web = flutter web 壳）。
+ALLOWED_MODES = ("mirror", "web")
+
+# flutter run 启动到 ready 的宽限（秒）：首帧出现前都算 starting。
+READY_TIMEOUT_SECONDS = 180.0
+# flutter pub get 超时（秒）：冷装依赖可能到分钟级。
+PUBGET_TIMEOUT_SECONDS = 300.0
+# 依赖自动 pub get 的最大重试次数（防死循环）。
+PUBGET_MAX_ATTEMPTS = 2
+# 启动日志上限（字节）：滚存。
+STARTUP_LOG_MAX_BYTES = 512 * 1024
+LOG_TAIL_BYTES = 8 * 1024
+# 帧泵节流（秒）：拍帧间隔下限——adb screencap 单帧 100–300ms，1.5s 一帧
+# 平衡 CPU 与流畅度（够确认界面长相；交互预览是 v2 的事）。
+FRAME_INTERVAL_SECONDS = 1.5
+# 单帧尺寸上限（字节）：异常大图（截图失败输出文本）丢弃。
+FRAME_MAX_BYTES = 4 * 1024 * 1024
+
+# flutter web-dev-server / dart debug 端口行解析。
+_PORT_RE = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\]):(\d{4,5})")
+# flutter run 设备就绪行（帧泵启动条件）。
+_FLUTTER_READY_RE = re.compile(r"Flutter run key commands|Dart VM Service|is being served at")
+
+_process_lock = threading.Lock()
+# key = workdir（锚定后的绝对路径）→ 预览进程条目（含帧泵）。
+_processes: dict[str, dict] = {}
+# key = workdir → flutter pub get 安装任务。
+_installs: dict[str, dict] = {}
+
+
+def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
+    """启动移动预览（幂等 + 依赖自动闭环）。
+
+    mode="mirror"：`flutter run -d <device_id> --machine -r`（--machine 输出
+    JSON 行便于解析就绪信号；不传 --machine 时日志解析兜底）——Android 设备
+    起帧泵 screencap 循环；iOS 模拟器起 xcrun simctl io 截图循环。
+    mode="web"：`flutter run -d chrome --web-port 0`，日志解析端口，预览区
+    iframe 直连（L2 降级）。
+    Flutter 项目必须有 pubspec.yaml，否则 ValueError（原生 Android gradle
+    链路 v1.5 再做，本模块只服务 flutter）。"""
+    if mode not in ALLOWED_MODES:
+        raise ValueError(f"不支持的预览形态「{mode}」——可选：{' / '.join(ALLOWED_MODES)}")
+    if not (workdir / "pubspec.yaml").is_file():
+        raise ValueError("该目录不是 Flutter 项目（缺 pubspec.yaml），移动预览暂只支持 Flutter 项目")
+
+    key = str(workdir)
+    with _process_lock:
+        existing = _processes.get(key)
+        if existing:
+            current = _live_status(existing)
+            if current["status"] != "stopped":
+                return current
+            _processes.pop(key, None)
+
+        # 依赖缺口：.dart_tool 缺失（没跑过 pub get）或 pubspec.lock 比声明旧。
+        install = _installs.get(key)
+        attempts = int((install or {}).get("attempts") or 0)
+        if _needs_pubget(workdir) and not (install and install.get("running")) and attempts < PUBGET_MAX_ATTEMPTS:
+            reason = "依赖未就绪（缺 .dart_tool 或 pubspec.yaml 有新变更）"
+            _installs[key] = {
+                "running": True, "ok": None, "log": "", "mode": mode,
+                "device_id": device_id,
+                "started_at": time.time(), "reason": reason,
+                "attempts": attempts + 1,
+            }
+            threading.Thread(target=_run_pubget, args=(workdir,), daemon=True).start()
+            return _stopped_like_status("installing", reason)
+
+        # 命令组装（argv 列表，无 shell 插值）。
+        argv = ["flutter", "run"]
+        if mode == "web":
+            argv += ["-d", "chrome", "--web-port", "0"]
+        else:
+            argv += ["-d", device_id or ""] if device_id else ["-d", "auto"]
+        flutter = shutil.which("flutter")
+        if flutter:
+            argv[0] = flutter
+        proc = subprocess.Popen(
+            argv,  # noqa: S603 — argv 白名单形态，无 shell 插值
+            cwd=str(workdir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "PATH": _flutter_dir_on_path()},
+            start_new_session=True,
+        )
+        entry = {
+            "proc": proc,
+            "mode": mode,
+            "device_id": device_id,
+            "port": None,
+            "command": " ".join(argv),
+            "workdir": key,
+            "started_at": time.time(),
+            "log": "",
+            "frame": None,           # 最新一帧（JPEG bytes）——镜像模式
+            "frame_at": 0.0,
+            "frames": 0,
+            "pump": None,            # 帧泵线程 stop 事件
+        }
+        _processes[key] = entry
+        if install is not None:
+            install["attempts"] = 0
+        threading.Thread(target=_consume_output, args=(entry,), daemon=True).start()
+        if mode == "web":
+            threading.Thread(target=_discover_port, args=(entry,), daemon=True).start()
+        else:
+            threading.Thread(target=_pump_frames, args=(entry,), daemon=True).start()
+        return _live_status(entry)
+
+
+def status(workdir: Path) -> dict:
+    """指定工作目录的移动预览状态（含帧计数与端口）。"""
+    key = str(workdir)
+    with _process_lock:
+        install = _installs.get(key)
+        if install and install.get("running"):
+            return _stopped_like_status("installing", install.get("reason"))
+        if install and install.get("ok") is False:
+            result = _stopped_like_status("stopped", "依赖安装失败（flutter pub get）")
+            result["logTail"] = f"flutter pub get 失败：\n{(install.get('log') or '')[-LOG_TAIL_BYTES:]}"
+            return result
+        entry = _processes.get(key)
+        if not entry:
+            if install and install.get("ok") is True:
+                # pub get 完成：锁外重入 start 自动拉起（见 workspace_dev.status 同款注释）。
+                resume = install.get("mode") or "mirror"
+                device = install.get("device_id")
+                _process_lock.release()
+                try:
+                    return start(workdir, resume, device)
+                finally:
+                    _process_lock.acquire()
+            return _stopped_like_status("stopped", None)
+        return _live_status(entry)
+
+
+def stop(workdir: Path) -> dict:
+    """停止单个目录的移动预览（幂等）。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if entry:
+            _terminate(entry)
+            _processes.pop(key, None)
+        return _stopped_like_status("stopped", None)
+
+
+def stop_all() -> None:
+    """停止全部移动预览——lifespan 关停钩子，杜绝进程泄漏。"""
+    with _process_lock:
+        for entry in list(_processes.values()):
+            _terminate(entry)
+        _processes.clear()
+
+
+def logs(workdir: Path) -> dict:
+    """启动日志（滚存截断到上限）。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if not entry:
+            return {"log": "", "port": None, "status": "stopped"}
+        return {
+            "log": entry["log"][-STARTUP_LOG_MAX_BYTES:],
+            "port": entry["port"],
+            "status": _live_status(entry)["status"],
+        }
+
+
+def latest_frame(workdir: Path) -> bytes | None:
+    """最新一帧（镜像模式；无帧/未启动返回 None）。流端点据此取帧。"""
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+        if not entry:
+            return None
+        return entry.get("frame")
+
+
+# --- 内部工具 ------------------------------------------------------------
+
+
+def _needs_pubget(workdir: Path) -> bool:
+    """依赖就绪判定：.dart_tool 目录缺失，或 pubspec.lock 比 pubspec.yaml 旧
+    （Agent 改了依赖声明没跑 pub get——对齐 workspace_dev 的缺口检测语义）。"""
+    if not (workdir / ".dart_tool").is_dir():
+        return True
+    lock = workdir / "pubspec.lock"
+    pubspec = workdir / "pubspec.yaml"
+    try:
+        return lock.stat().st_mtime < pubspec.stat().st_mtime
+    except OSError:
+        return True
+
+
+def _run_pubget(workdir: Path) -> None:
+    """后台跑 flutter pub get，进度写 _installs 供 status 轮询。"""
+    key = str(workdir)
+    try:
+        proc = subprocess.run(
+            ["flutter", "pub", "get"],  # noqa: S603 — argv 白名单
+            cwd=str(workdir), capture_output=True, text=True, timeout=PUBGET_TIMEOUT_SECONDS,
+            env={**os.environ, "PATH": _flutter_dir_on_path()},
+        )
+        ok = proc.returncode == 0
+        log = (proc.stdout or "") + (proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        ok, log = False, f"flutter pub get 超时（{PUBGET_TIMEOUT_SECONDS}s）"
+    except FileNotFoundError:
+        ok, log = False, "宿主机未安装 flutter 命令"
+    except Exception as exc:  # noqa: BLE001 — 安装失败带回原因而不是炸 status
+        ok, log = False, f"flutter pub get 执行失败：{exc}"
+    with _process_lock:
+        prev = _installs.get(key) or {}
+        _installs[key] = {**prev, "running": False, "ok": ok, "log": log}
+
+
+def _consume_output(entry: dict) -> None:
+    """后台读 stdout（合并 stderr）：滚存日志（截断）+ 就绪信号解析。"""
+    proc: subprocess.Popen = entry["proc"]
+    try:
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="replace")
+            entry["log"] = (entry["log"] + line)[-STARTUP_LOG_MAX_BYTES:]
+            if entry.get("port") is None and entry["mode"] == "web":
+                m = _PORT_RE.search(line)
+                if m:
+                    entry["port"] = int(m.group(1))
+    except Exception:  # noqa: BLE001 — 读流断开只影响日志，不终止进程
+        pass
+
+
+def _discover_port(entry: dict) -> None:
+    """web 模式端口发现兜底：整段日志正则重扫（flutter 偶发慢打端口行）。"""
+    deadline = time.time() + READY_TIMEOUT_SECONDS
+    while time.time() < deadline:
+        if entry["proc"].poll() is not None:
+            return
+        if entry.get("port") is None:
+            m = _PORT_RE.search(entry["log"])
+            if m:
+                entry["port"] = int(m.group(1))
+                return
+        time.sleep(0.5)
+
+
+def _pump_frames(entry: dict) -> None:
+    """镜像模式帧泵：循环拍帧写 entry["frame"]（环形一格，慢消费者不堆积）。
+
+    Android：`adb -s <id> exec-out screencap -p`（PNG，直接推——浏览器 <img>
+    原生解 PNG；MJPEG 分帧在流端点做转码懒招：PNG 帧 boundary 透传即可，
+    实际用 multipart/x-mixed-replace + image/jpeg 需转码——权衡后 v1 直接
+    推 PNG 并声明 image/png 逐帧（`<img>` 会自动刷新整图）改用长轮询接口
+    简化为 latest_frame 拉取 + 前端定时刷新；iOS：xcrun simctl io <udid>
+    screenshot。帧间隔 FRAME_INTERVAL_SECONDS 节流。"""
+    import workspace_project
+
+    dev_id = entry.get("device_id") or ""
+    platform = None
+    # 设备平台判定：flutter 设备 id 约定（emulator-* / 设备序列号 = android；
+    # UDID（UUID 形态）= ios 模拟器）。查不到就尝试两侧工具。
+    if dev_id.startswith("emulator-") or (dev_id and "-" in dev_id and dev_id.replace("-", "").isdigit()):
+        platform = "android"
+    elif re.fullmatch(r"[0-9A-F-]{36}", dev_id or ""):
+        platform = "ios"
+    chains = workspace_project.toolchains()
+    if platform is None:
+        if chains["adb"]:
+            platform = "android"
+        elif dev_id and chains["xcodebuild"]:
+            platform = "ios"
+    if platform is None or (platform == "android" and not chains.get("adb")) or (platform == "ios" and not chains.get("xcodebuild")):
+        # 平台不可判定 / 工具链缺席：帧泵无事可做，直接挂 stop 事件退出
+        # （start 传来的设备 id 形态不可识别时避免每 1.5s 空转一轮工具调用）。
+        stop_event = threading.Event()
+        entry["pump"] = stop_event
+        return
+    stop_event = threading.Event()
+    entry["pump"] = stop_event
+    try:
+        while not stop_event.is_set() and entry["proc"].poll() is None:
+            frame = _capture_frame(dev_id, platform, chains)
+            if frame:
+                entry["frame"] = frame
+                entry["frame_at"] = time.time()
+                entry["frames"] = int(entry.get("frames") or 0) + 1
+            else:
+                # 连续取不到帧（设备掉线/截图失败）：指数退避到 5s，避免
+                # 每拍都空跑子进程；取到帧即复位节奏。
+                entry["misses"] = int(entry.get("misses") or 0) + 1
+            wait = FRAME_INTERVAL_SECONDS if frame else min(FRAME_INTERVAL_SECONDS * (1 + int(entry.get("misses") or 0)), 5.0)
+            if frame:
+                entry["misses"] = 0
+            stop_event.wait(wait)
+    except Exception:  # noqa: BLE001 — 帧泵崩溃不影响预览进程
+        pass
+
+
+def _capture_frame(dev_id: str, platform: str | None, chains: dict) -> bytes | None:
+    """单帧捕获：Android 走 adb screencap；iOS 模拟器走 simctl screenshot。"""
+    if platform == "android" and chains.get("adb"):
+        return _screencap_adb(dev_id)
+    if platform == "ios" and chains.get("xcodebuild"):
+        return _screenshot_simctl(dev_id)
+    return None
+
+
+def _screencap_adb(dev_id: str) -> bytes | None:
+    argv = ["adb"]
+    if dev_id:
+        argv += ["-s", dev_id]
+    argv += ["exec-out", "screencap", "-p"]
+    try:
+        proc = subprocess.run(
+            argv,  # noqa: S603 — argv 白名单形态
+            capture_output=True, timeout=10, check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    data = proc.stdout or b""
+    if proc.returncode != 0 or not data.startswith(b"\x89PNG") or len(data) > FRAME_MAX_BYTES:
+        return None
+    return data
+
+
+def _screenshot_simctl(udid: str) -> bytes | None:
+    if not udid:
+        return None
+    try:
+        proc = subprocess.run(
+            ["xcrun", "simctl", "io", udid, "screenshot", "-"],  # noqa: S603 — argv 白名单
+            capture_output=True, timeout=10, check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    data = proc.stdout or b""
+    if proc.returncode != 0 or not data.startswith(b"\x89PNG") or len(data) > FRAME_MAX_BYTES:
+        return None
+    return data
+
+
+def _live_status(entry: dict) -> dict:
+    proc: subprocess.Popen = entry["proc"]
+    if proc.poll() is not None:
+        return {
+            "status": "stopped", "mode": entry["mode"], "port": entry["port"],
+            "pid": None, "command": entry["command"], "ready": False,
+            "returnCode": proc.returncode,
+            "logTail": entry["log"][-LOG_TAIL_BYTES:], "reason": None,
+            "deviceId": entry.get("device_id"), "frames": entry.get("frames") or 0,
+        }
+    if entry["mode"] == "web":
+        ready = entry.get("port") is not None
+        return {
+            "status": "running" if ready else "starting", "mode": "web",
+            "port": entry["port"], "pid": proc.pid, "command": entry["command"],
+            "ready": ready, "returnCode": None, "logTail": None, "reason": None,
+            "deviceId": None, "frames": 0,
+        }
+    # 镜像模式：有帧即 running。
+    ready = (entry.get("frames") or 0) > 0
+    if not ready and time.time() - entry["started_at"] > READY_TIMEOUT_SECONDS:
+        _terminate(entry)
+        _processes.pop(entry["workdir"], None)
+        return _stopped_like_status("stopped", f"启动超时（{int(READY_TIMEOUT_SECONDS)}s 内未出现首帧）")
+    return {
+        "status": "running" if ready else "starting", "mode": "mirror",
+        "port": None, "pid": proc.pid, "command": entry["command"],
+        "ready": ready, "returnCode": None, "logTail": None, "reason": None,
+        "deviceId": entry.get("device_id"), "frames": entry.get("frames") or 0,
+    }
+
+
+def _stopped_like_status(status: str, reason: str | None) -> dict:
+    return {
+        "status": status, "mode": None, "port": None, "pid": None,
+        "command": None, "ready": False, "returnCode": None,
+        "logTail": None, "reason": reason, "deviceId": None, "frames": 0,
+    }
+
+
+def _terminate(entry: dict) -> None:
+    """终止进程组 + 帧泵线程（SIGTERM → 3s 后 SIGKILL 兜底）。"""
+    pump = entry.get("pump")
+    if pump is not None:
+        pump.set()
+    proc: subprocess.Popen = entry["proc"]
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _flutter_dir_on_path() -> str:
+    """PATH 前置 flutter 所在目录：子进程需要同前 flutter/dart。"""
+    flutter = shutil.which("flutter")
+    if not flutter:
+        return os.environ.get("PATH", "")
+    return f"{Path(flutter).parent}{os.pathsep}{os.environ.get('PATH', '')}"

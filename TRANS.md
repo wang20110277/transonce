@@ -28,6 +28,7 @@ npm run build       # vite build → dist/
 # 测试（冒烟需后端已启动并完成种子）
 python3 trans-once/tests/smoke.py          # 端到端冒烟，150 余项检查，以输出为准（SMOKE_ONLY=alerts 只跑告警一节；SMOKE_ONLY=workspace 只跑工作台一节，SMOKE_PROTOTYPE=1 加跑原型生成）
 python3 trans-once/tests/workspace_flow.py # 本地工作台离线测试（路径消毒/原子写/git 解析/发布/原型意图）
+python3 trans-once/tests/mobile_flow.py    # 移动工作台离线测试（项目识别/设备解析/flutter 进程注册表/runserver 分流）
 python3 trans-once/tests/microsoft_flow.py # 微软登录回调离线测试
 python3 trans-once/tests/ldap_flow.py      # LDAP 登录离线测试（过滤器转义 / UAC / 设置校验 / 建号限流）
 python3 trans-once/tests/notifiers_flow.py # 告警消息离线测试（签名 / 消息体 / 掩码 / 发送）
@@ -38,10 +39,10 @@ cd trans-once-desktop && npm install && npm start   # dev / smoke / dist（elect
 
 ## Architecture
 
-- `trans-once/` 后端：`main.py` 装配 FastAPI（lifespan 内做 stale run 恢复 + `seed.py` 幂等建超管）；`config.py` 环境变量与权限目录；`deps.py` 提供 `get_current_user` / `load_tenant_context(user, tenant_id, permission)` / `log_activity`；`security.py` 密码哈希、令牌、字段加密；`orchestration.py` Agent 动作与部署闸门（含 `prototype` 意图——Agent 生成零依赖单页包落工作区）；`agents.py` + `acp_agent.py` 运行时分发；`gitlab_client.py`、`microsoft_client.py`、`oidc_client.py`、`platform_settings.py`、`net_guard.py` 为外部集成；`workspace_fs.py`（本地工作区路径消毒/原子读写）、`workspace_git.py`（porcelain v2 只读着色）、`workspace_publish.py`（打包上传 MinIO）、`workspace_terminal.py`（PTY 会话 + 帧式输出：snapshot/output/exit 长轮询协议，进程生命周期归后端、视图可拆卸重接，每用户上限 `WORKSPACE_TERMINAL_MAX_SESSIONS`）服务本地工作台；`notifiers.py`（告警消息渲染、加签、发送）和 `alert_notify.py`（筛选通道、并行推送、写推送记录）负责告警通知。
-- `trans-once/routers/`：`auth`（`/api/auth`）、`tenants`（`/api`，含成员/角色/加入申请/Agent/工作台）、`projects`、`pipeline`、`devops`、`coderepos`、`workspace`（`/api/tenants/{tenant_id}/workspace`，本地工作台树/读写/git 状态/发布/终端）、`agentchat`（均 `/api/tenants/{tenant_id}`）、`agent_runtime`（`/api/agent-runtime`）。
+- `trans-once/` 后端：`main.py` 装配 FastAPI（lifespan 内做 stale run 恢复 + `seed.py` 幂等建超管）；`config.py` 环境变量与权限目录；`deps.py` 提供 `get_current_user` / `load_tenant_context(user, tenant_id, permission)` / `log_activity`；`security.py` 密码哈希、令牌、字段加密；`orchestration.py` Agent 动作与部署闸门（含 `prototype` 意图——Agent 生成零依赖单页包落工作区；runserver 意图按项目类型分流 Web/移动链路）；`agents.py` + `acp_agent.py` 运行时分发；`gitlab_client.py`、`microsoft_client.py`、`oidc_client.py`、`platform_settings.py`、`net_guard.py` 为外部集成；`workspace_fs.py`（本地工作区路径消毒/原子读写）、`workspace_git.py`（porcelain v2 只读着色）、`workspace_publish.py`（打包上传 MinIO）、`workspace_dev.py`（Web dev server 托管）、`workspace_project.py`（项目技术栈识别 + flutter/adb 设备发现）、`workspace_mobile.py`（移动预览托管：flutter run 镜像/Web 壳 + adb/simctl 帧泵 + pub get 自动闭环）、`workspace_terminal.py`（PTY 会话 + 帧式输出：snapshot/output/exit 长轮询协议，进程生命周期归后端、视图可拆卸重接，每用户上限 `WORKSPACE_TERMINAL_MAX_SESSIONS`）服务本地工作台；`notifiers.py`（告警消息渲染、加签、发送）和 `alert_notify.py`（筛选通道、并行推送、写推送记录）负责告警通知。
+- `trans-once/routers/`：`auth`（`/api/auth`）、`tenants`（`/api`，含成员/角色/加入申请/Agent/工作台）、`projects`、`pipeline`、`devops`、`coderepos`、`workspace`（`/api/tenants/{tenant_id}/workspace`，本地工作台树/读写/git 状态/发布/终端/dev server/移动预览）、`agentchat`（均 `/api/tenants/{tenant_id}`）、`agent_runtime`（`/api/agent-runtime`）。
 - `trans-once/migrations/versions/`：`0001` 初始链路 → `0010` 告警通知；新增表/列必须写迁移，启动时检查版本。
-- `trans-once-web-ui/` 前端：`src/App.tsx` 登录/租户门禁与权限菜单；`src/views/` 页面；`src/components/` 业务组件；`src/lib/session.ts`（认证/权限）、`store.ts`（租户工作区数据）、`agentModels.ts`；`src/services/api.ts` 唯一 API 客户端；`components/ui/` 为 shadcn 基础组件（alias `@` → 前端根目录）。
+- `trans-once-web-ui/` 前端：`src/App.tsx` 登录/租户门禁与权限菜单；`src/views/` 页面；`src/components/` 业务组件（`workbench/FormSwitcher` 切 Studio Web/Android/iOS 形态、`workbench/MobilePreview` 移动镜像预览）；`src/lib/session.ts`（认证/权限）、`store.ts`（租户工作区数据）、`agentModels.ts`；`src/services/api.ts` 唯一 API 客户端；`components/ui/` 为 shadcn 基础组件（alias `@` → 前端根目录）。
 - `trans-once-desktop/electron/main.js`：`app://` 协议加载 `dist/`，主进程代理 `/api`、`/asr`，前端零改动。
 - `docs/ARCHITECTURE.md` 架构与数据模型；`docs/superpowers/{plans,specs}` 设计文档。
 

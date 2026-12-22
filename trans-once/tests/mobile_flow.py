@@ -1,0 +1,330 @@
+"""Offline checks for the mobile workbench layer — no network, no database.
+
+Covers what a wrong implementation would break silently in production:
+project type detection across stacks (flutter / android / ios / rn / web),
+device list parsing and merge dedup (flutter --machine JSON, adb -l lines,
+offline/unauthorized filtering, transport-id alignment), workspace_mobile
+process registry semantics (idempotent start, stop, pub get auto-close,
+frame buffer), and the runserver intent routing to the mobile link.
+
+Usage: python3 trans-once/tests/mobile_flow.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import workspace_project as wp  # noqa: E402
+
+passed = 0
+failed: list[str] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global passed
+    if condition:
+        passed += 1
+        print(f"  ✓ {name}")
+    else:
+        failed.append(name)
+        print(f"  ✗ {name}{(' — ' + detail) if detail else ''}")
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="mobile-flow-"))
+
+    # --- detect_project_type 全表 ------------------------------------------
+    print("[detect_project_type: evidence-based routing]")
+
+    flutter_dir = tmp / "flutter-app"
+    flutter_dir.mkdir()
+    (flutter_dir / "pubspec.yaml").write_text(
+        "name: demo\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        encoding="utf-8",
+    )
+    info = wp.detect_project_type(flutter_dir)
+    check("flutter pubspec detected as flutter", info["form"] == "flutter", str(info))
+    check("flutter maps to android studio form", info["studioForm"] == "android")
+    check("flutter confidence high", info["confidence"] == "high")
+    check("flutter suggested command is flutter run", info["suggestedCommand"] == "flutter run")
+
+    android_dir = tmp / "android-app"
+    android_dir.mkdir()
+    (android_dir / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+    (android_dir / "settings.gradle").write_text("", encoding="utf-8")
+    info = wp.detect_project_type(android_dir)
+    check("gradlew detected as android", info["form"] == "android", str(info))
+    check("android maps to android studio form", info["studioForm"] == "android")
+
+    android_kts = tmp / "android-kts"
+    android_kts.mkdir()
+    (android_kts / "app").mkdir()
+    (android_kts / "app" / "build.gradle.kts").write_text("", encoding="utf-8")
+    info = wp.detect_project_type(android_kts)
+    check("app/build.gradle.kts detected as android", info["form"] == "android", str(info))
+
+    ios_dir = tmp / "ios-app"
+    ios_dir.mkdir()
+    (ios_dir / "Demo.xcodeproj").mkdir()
+    info = wp.detect_project_type(ios_dir)
+    check("xcodeproj detected as ios", info["form"] == "ios", str(info))
+    check("ios maps to ios studio form", info["studioForm"] == "ios")
+
+    rn_dir = tmp / "expo-app"
+    rn_dir.mkdir()
+    (rn_dir / "package.json").write_text('{"dependencies": {"expo": "~51.0.0"}}', encoding="utf-8")
+    info = wp.detect_project_type(rn_dir)
+    check("expo package detected as rn", info["form"] == "rn", str(info))
+    check("rn maps to web studio form (v1)", info["studioForm"] == "web")
+
+    web_dir = tmp / "web-app"
+    web_dir.mkdir()
+    (web_dir / "package.json").write_text('{"dependencies": {"vite": "^6.0.0"}}', encoding="utf-8")
+    info = wp.detect_project_type(web_dir)
+    check("vite package detected as web", info["form"] == "web", str(info))
+
+    empty_dir = tmp / "empty"
+    empty_dir.mkdir()
+    info = wp.detect_project_type(empty_dir)
+    check("empty dir falls back to web low confidence", info["form"] == "web" and info["confidence"] == "low", str(info))
+
+    dart_only = tmp / "dart-only"
+    dart_only.mkdir()
+    (dart_only / "pubspec.yaml").write_text("name: pure_dart\n", encoding="utf-8")
+    info = wp.detect_project_type(dart_only)
+    check("pubspec without flutter dependency is not flutter", info["form"] != "flutter", str(info))
+
+    # --- 设备解析纯函数 -----------------------------------------------------
+    print("[device parsing: flutter --machine and adb -l]")
+
+    flutter_json = """[
+      {"id": "emulator-5554", "name": "sdk gphone64 arm64 (emulator-5554)", "targetPlatform": "android-arm64", "type": "emulator"},
+      {"id": "00008030-001A2D3E4F5G6H7", "name": "林达的 iPhone", "targetPlatform": "ios", "type": "device"},
+      {"id": "macos", "name": "MacBook Pro", "targetPlatform": "darwin-x64", "type": "device"},
+      {"id": "chrome", "name": "Chrome", "targetPlatform": "web-javascript", "type": "device"}
+    ]"""
+    devs = wp._parse_flutter_devices(flutter_json)
+    check("flutter parse keeps android emulator", any(d["id"] == "emulator-5554" and d["platform"] == "android" for d in devs), str(devs))
+    check("flutter parse keeps ios device", any(d["platform"] == "ios" for d in devs), str(devs))
+    check("flutter parse drops macos/web devices", all(d["platform"] in ("android", "ios") for d in devs), str(devs))
+    check("flutter parse empty payload", wp._parse_flutter_devices(None) == [])
+    check("flutter parse invalid json", wp._parse_flutter_devices("not json at all") == [])
+
+    adb_out = """List of devices attached
+emulator-5554   device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64xa64
+ABC123XYZ       device usb:1-1 product: Pixel 8 model: Pixel_8
+DEV000          unauthorized
+DEV001          offline
+"""
+    devs = wp._parse_adb_devices(adb_out)
+    check("adb parse emulator with model", devs[0]["name"] == "sdk_gphone64_arm64" and devs[0]["type"] == "emulator", str(devs))
+    check("adb parse physical device", any(d["id"] == "ABC123XYZ" and d["type"] == "device" for d in devs), str(devs))
+    check("adb parse skips unauthorized/offline", len(devs) == 2, str(devs))
+    check("adb parse empty payload", wp._parse_adb_devices(None) == [])
+
+    # 合并去重：flutter 侧 emulator-5554 + adb 侧同设备 → 一条。
+    with patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": True, "xcodebuild": False}), \
+         patch.object(wp, "_run", lambda argv: flutter_json if argv[0] == "flutter" else adb_out):
+        merged = wp.list_devices()
+    ids = [d["id"] for d in merged["items"]]
+    check("merge dedups emulator-5554 across flutter and adb", ids.count("emulator-5554") == 1, str(ids))
+    check("merge keeps physical device from adb only", "ABC123XYZ" in ids, str(ids))
+    check("merge drops non-mobile flutter entries", all(d["platform"] in ("android", "ios") for d in merged["items"]), str(merged))
+
+    # 工具链缺席 → 空列表 + 布尔（不抛错）。
+    with patch.object(wp, "toolchains", lambda: {"flutter": False, "adb": False, "xcodebuild": False}):
+        empty = wp.list_devices()
+    check("no toolchain yields empty items", empty["items"] == [], str(empty))
+    check("no toolchain reports booleans", empty["toolchains"] == {"flutter": False, "adb": False, "xcodebuild": False})
+
+    # --- workspace_mobile：注册表语义（mock 掉真实子进程） ------------------
+    print("[workspace_mobile: registry semantics with fake subprocess]")
+    import workspace_mobile as wm
+
+    fl_dir = tmp / "flutter-run"
+    fl_dir.mkdir()
+    (fl_dir / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+    (fl_dir / ".dart_tool").mkdir()
+    (fl_dir / "pubspec.lock").write_text("{}", encoding="utf-8")
+
+    class _FakeProc:
+        pid = 424242
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.returncode = -9
+
+        stdout = iter([b"Launching lib/main.dart ...\n"])
+
+    created: list[list[str]] = []
+
+    def _fake_popen(argv, **kwargs):
+        created.append(argv)
+        return _FakeProc()
+
+    with patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.shutil, "which", lambda name: f"/usr/local/bin/{name}" if name in ("flutter", "adb") else None), \
+         patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": False, "xcodebuild": False}):
+        r1 = wm.start(fl_dir, "mirror", "emulator-5554")
+        check("start returns starting for mirror mode", r1["status"] == "starting", str(r1))
+        check("start argv targets the device", created[0][-1] == "emulator-5554" and created[0][0].endswith("flutter"), str(created))
+        r2 = wm.start(fl_dir, "mirror", "emulator-5554")
+        check("second start is idempotent (same pid)", r2["pid"] == r1["pid"] and len(created) == 1, f"{r1.get('pid')} vs {r2.get('pid')}")
+        # 注入一帧 → running。
+        with wm._process_lock:
+            for entry in wm._processes.values():
+                if entry["workdir"] == str(fl_dir):
+                    entry["frame"] = b"\x89PNG fake frame"
+                    entry["frames"] = 1
+        r3 = wm.status(fl_dir)
+        check("frame presence flips status to running", r3["status"] == "running", str(r3))
+        frame = wm.latest_frame(fl_dir)
+        check("latest_frame returns injected png", frame == b"\x89PNG fake frame")
+        r4 = wm.stop(fl_dir)
+        check("stop returns stopped", r4["status"] == "stopped")
+        check("stop clears the entry", str(fl_dir) not in wm._processes)
+        r5 = wm.status(fl_dir)
+        check("status after stop is stopped", r5["status"] == "stopped")
+
+    # 非法输入：不支持的模式 / 非 flutter 项目。
+    try:
+        wm.start(fl_dir, "badmode")
+        check("unsupported mode raises ValueError", False, "no raise")
+    except ValueError as e:
+        check("unsupported mode raises ValueError", "不支持" in str(e))
+
+    plain = tmp / "plain-web"
+    plain.mkdir()
+    (plain / "package.json").write_text("{}", encoding="utf-8")
+    try:
+        wm.start(plain, "mirror")
+        check("non-flutter dir raises ValueError", False, "no raise")
+    except ValueError as e:
+        check("non-flutter dir raises ValueError", "pubspec" in str(e))
+
+    # 依赖缺口 → installing（.dart_tool 缺失场景）。
+    pub_dir = tmp / "flutter-pubget"
+    pub_dir.mkdir()
+    (pub_dir / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+    # pub get 也不能真跑：patch _run_pubget 为空操作。
+    with patch.object(wm, "_run_pubget", lambda workdir: None):
+        r = wm.start(pub_dir, "mirror", None)
+    check("missing .dart_tool triggers installing", r["status"] == "installing", str(r))
+    check("installing carries reason", bool(r.get("reason")))
+
+    # 帧泵捕获函数：坏数据（非 PNG）丢弃。
+    class _FakeRun:
+        def __init__(self, rc, out):
+            self.returncode = rc
+            self.stdout = out
+
+    with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeRun(0, b"error text not png")):
+        check("screencap non-png output dropped", wm._screencap_adb("emulator-5554") is None)
+    with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeRun(0, b"\x89PNG real frame")):
+        check("screencap png output kept", wm._screencap_adb("emulator-5554") == b"\x89PNG real frame")
+    with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeRun(1, b"")):
+        check("screencap nonzero rc dropped", wm._screencap_adb("emulator-5554") is None)
+
+    # --- runserver 意图路由（orchestration 联动） ---------------------------
+    print("[runserver intent: routes to mobile link]")
+    import orchestration as orch
+
+    class _Ctx:
+        tenant = {"id": "00000000-0000-0000-0000-000000000001"}
+        user = {"id": "00000000-0000-0000-0000-000000000002"}
+
+    events: list[tuple] = []
+
+    def _fake_activity(ctx, type_, payload=None, **kw):
+        events.append((type_, payload or {}))
+
+    fl_root = tmp / "flutter-orch"
+    fl_root.mkdir()
+    (fl_root / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+    (fl_root / ".dart_tool").mkdir()
+    (fl_root / "pubspec.lock").write_text("{}", encoding="utf-8")
+
+    fake_result = {
+        "status": "starting", "mode": "mirror", "port": None, "pid": 1,
+        "command": "flutter run", "ready": False, "returnCode": None,
+        "logTail": None, "reason": None, "deviceId": "emulator-5554", "frames": 0,
+    }
+
+    with patch.object(orch.workspace_fs, "local_roots", lambda: [tmp]), \
+         patch.object(orch, "log_activity", _fake_activity), \
+         patch.object(wp, "list_devices", lambda: {
+             "items": [{"id": "emulator-5554", "name": "Pixel 8 模拟器", "platform": "android", "type": "emulator"}],
+             "toolchains": {"flutter": True, "adb": True, "xcodebuild": False},
+         }), \
+         patch.object(wm, "start", lambda base, mode, device: {**fake_result, "mode": mode, "deviceId": device}):
+        reply, result = orch._handle_runserver(_Ctx(), "启动并预览", str(fl_root))
+    check("flutter dir routes to mobilepreview kind", result.get("kind") == "mobilepreview", str(result))
+    check("mobile start got mirror mode with device", result.get("mode") == "mirror" and result.get("deviceId") == "emulator-5554", str(result))
+    check("mobile activity logged", any(e[0] == "workspace.mobile_preview_started_by_chat" for e in events))
+    check("reply mentions the device", "Pixel 8 模拟器" in reply, reply)
+
+    # 无设备 → L2 Web 壳。
+    with patch.object(orch.workspace_fs, "local_roots", lambda: [tmp]), \
+         patch.object(orch, "log_activity", _fake_activity), \
+         patch.object(wp, "list_devices", lambda: {"items": [], "toolchains": {"flutter": True, "adb": False, "xcodebuild": False}}), \
+         patch.object(wm, "start", lambda base, mode, device: {**fake_result, "mode": mode, "deviceId": device}):
+        reply, result = orch._handle_runserver(_Ctx(), "启动并预览", str(fl_root))
+    check("no device falls back to web shell (L2)", result.get("mode") == "web" and result.get("level") == "L2", str(result))
+    check("L2 reply mentions web preview", "Web" in reply, reply)
+
+    # 停止语义走移动链路。
+    stopped_at: dict = {}
+
+    def _fake_mstop(base):
+        stopped_at["base"] = str(base)
+        return {"status": "stopped", "mode": None, "port": None, "pid": None, "command": None, "ready": False, "returnCode": None, "logTail": None, "reason": None, "deviceId": None, "frames": 0}
+
+    with patch.object(orch.workspace_fs, "local_roots", lambda: [tmp]), \
+         patch.object(orch, "log_activity", _fake_activity), \
+         patch.object(wm, "stop", _fake_mstop):
+        reply, result = orch._handle_runserver(_Ctx(), "停掉服务器", str(fl_root))
+    check("stop routes to mobile link", stopped_at.get("base") == os.path.realpath(fl_root), str(stopped_at))
+    check("stop result kind mobilepreview stopped", result.get("kind") == "mobilepreview" and result.get("status") == "stopped")
+
+    # Web 项目照旧走 dev server（不回退）。
+    web_root = tmp / "web-orch"
+    web_root.mkdir()
+    (web_root / "package.json").write_text('{"dependencies": {"vite": "^6.0.0"}}', encoding="utf-8")
+    dev_started: dict = {}
+
+    def _fake_devstart(base, command):
+        dev_started["base"] = str(base)
+        dev_started["command"] = command
+        return {"status": "starting", "port": None, "pid": 1, "command": command, "ready": False, "returnCode": None, "logTail": None}
+
+    with patch.object(orch.workspace_fs, "local_roots", lambda: [tmp]), \
+         patch.object(orch, "log_activity", _fake_activity), \
+         patch("workspace_dev.start", _fake_devstart):
+        reply, result = orch._handle_runserver(_Ctx(), "启动并预览", str(web_root))
+    check("web dir still routes to devserver kind", result.get("kind") == "devserver", str(result))
+    check("web dir starts npm run dev", dev_started.get("command") == "npm run dev")
+
+    print()
+    if failed:
+        print(f"FAILED: {len(failed)} checks failed ({passed} passed)")
+        for name in failed:
+            print(f"  - {name}")
+        return 1
+    print(f"OK: all {passed} checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
