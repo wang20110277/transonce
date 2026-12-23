@@ -400,6 +400,14 @@ def _live_status(entry: dict) -> dict:
         }
     if entry["mode"] == "web":
         ready = entry.get("port") is not None
+        if not ready and time.time() - entry["started_at"] > READY_TIMEOUT_SECONDS:
+            # web 壳同样要超时兜底：flutter 拉的 Chrome 调试实例若中途被杀
+            # （进程组级联 / 浏览器崩溃），dart 父进程会永远停在
+            # "Waiting for connection from debug service"——曾经只有 mirror
+            # 分支有超时，web 卡 starting 十几分钟不翻 stopped。
+            _terminate(entry)
+            _processes.pop(entry["workdir"], None)
+            return _stopped_like_status("stopped", f"启动超时（{int(READY_TIMEOUT_SECONDS)}s 内未发现 Web 壳端口）")
         return {
             "status": "running" if ready else "starting", "mode": "web",
             "port": entry["port"], "pid": proc.pid, "command": entry["command"],
