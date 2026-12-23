@@ -170,14 +170,14 @@ DEV001          offline
       {"udid": "117AB54D-2256-411B-A8A1-E0A6932B1D66", "name": "TransGlass iPhone 14", "isAvailable": true, "state": "Shutdown"}
     ]}}"""
     with patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": False, "xcodebuild": True}), \
-         patch.object(wp, "_run", lambda argv: "[]" if argv[0] == "flutter" else simctl_only):
+         patch.object(wp, "_run", lambda argv, timeout=None: "[]" if argv[0] == "flutter" else simctl_only):
         merged = wp.list_devices()
     ids = [d["id"] for d in merged["items"]]
     check("simctl complements flutter with shutdown simulators", "117AB54D-2256-411B-A8A1-E0A6932B1D66" in ids, str(merged))
 
     # 合并去重：flutter 侧 emulator-5554 + adb 侧同设备 → 一条。
     with patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": True, "xcodebuild": False}), \
-         patch.object(wp, "_run", lambda argv: flutter_json if argv[0] == "flutter" else adb_out):
+         patch.object(wp, "_run", lambda argv, timeout=None: flutter_json if argv[0] == "flutter" else adb_out):
         merged = wp.list_devices()
     ids = [d["id"] for d in merged["items"]]
     check("merge dedups emulator-5554 across flutter and adb", ids.count("emulator-5554") == 1, str(ids))

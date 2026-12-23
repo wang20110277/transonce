@@ -21,6 +21,10 @@ from pathlib import Path
 
 # 设备发现子进程的超时（秒）：工具不存在会 FileNotFoundError，慢也只是几秒。
 DEVICE_TIMEOUT_SECONDS = 8.0
+# flutter devices 单独收紧（秒）：flutter_tools 冷启动实测 25s+（扫 pub cache +
+# analytics），超时就丢弃 flutter 侧结果——adb(0.1s)/simctl(1s) 兜底足够，
+# 不能让设备发现整体被拖到 10s+（前端空态误导「检测不到设备」）。
+FLUTTER_DEVICES_TIMEOUT_SECONDS = 3.0
 
 # form → Studio 形态（flutter 项目双端可预览，前端默认按 android 面板展示）。
 FORM_TO_STUDIO_FORM = {"web": "web", "rn": "web", "flutter": "android", "android": "android", "ios": "ios"}
@@ -143,14 +147,28 @@ def list_devices() -> dict:
     items: list[dict] = []
     seen: dict[str, dict] = {}
 
-    if chains["flutter"]:
-        for dev in _parse_flutter_devices(_run(["flutter", "devices", "--machine"])):
+    # 三路并行发现（2026-12-23 修复「设备检测不到」：串行时 flutter devices
+    # 实测 25s+ 必超时，接口整体拖到 10s，前端空态误导用户以为没有设备。
+    # 并行后总耗时 = 最慢一路；flutter 侧超时就靠 adb/simctl 兜底）。
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        flutter_task = ex.submit(_run, ["flutter", "devices", "--machine"], FLUTTER_DEVICES_TIMEOUT_SECONDS) if chains["flutter"] else None
+        simctl_task = ex.submit(_run, ["xcrun", "simctl", "list", "devices", "available", "--json"]) if chains["xcodebuild"] else None
+        adb_task = ex.submit(_run, ["adb", "devices", "-l"]) if chains["adb"] else None
+
+    flutter_out = flutter_task.result() if flutter_task else None
+    simctl_out = simctl_task.result() if simctl_task else None
+    adb_out = adb_task.result() if adb_task else None
+
+    if flutter_out is not None:
+        for dev in _parse_flutter_devices(flutter_out):
             seen[dev["id"]] = dev
-    if chains["xcodebuild"]:
-        for dev in _parse_simctl_devices(_run(["xcrun", "simctl", "list", "devices", "available", "--json"])):
+    if simctl_out is not None:
+        for dev in _parse_simctl_devices(simctl_out):
             seen.setdefault(dev["id"], dev)
-    if chains["adb"]:
-        for dev in _parse_adb_devices(_run(["adb", "devices", "-l"])):
+    if adb_out is not None:
+        for dev in _parse_adb_devices(adb_out):
             # 同一设备 adb 显示 emulator-5554，flutter 显示带 (emulator-5554) 尾注：
             # 按 id 精确或名称尾注对齐去重，保留 flutter 侧的友好名称。
             merged = False
@@ -167,12 +185,12 @@ def list_devices() -> dict:
     return {"items": items, "toolchains": chains}
 
 
-def _run(argv: list[str]) -> str | None:
+def _run(argv: list[str], timeout: float | None = None) -> str | None:
     """白名单子进程执行：失败/超时返回 None（设备发现是尽力而为）。"""
     try:
         proc = subprocess.run(
             argv,  # noqa: S603 — argv 白名单（flutter/adb 固定形态），无 shell 插值
-            capture_output=True, timeout=DEVICE_TIMEOUT_SECONDS, check=False, text=True,
+            capture_output=True, timeout=timeout or DEVICE_TIMEOUT_SECONDS, check=False, text=True,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return None

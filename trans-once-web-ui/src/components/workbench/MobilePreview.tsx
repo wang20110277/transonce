@@ -349,20 +349,24 @@ export function MobilePreview({
           </div>
         ) : (
           <div className="min-h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
-            {target === "web" ? <Globe className="w-10 h-10 text-muted-foreground/40" /> : <Smartphone className="w-10 h-10 text-muted-foreground/40" />}
+            {target === "web" ? <Globe className="w-10 h-10 text-muted-foreground/40" /> : devices === null ? <Loader2 className="w-8 h-8 text-muted-foreground/40 animate-spin" /> : <Smartphone className="w-10 h-10 text-muted-foreground/40" />}
             <p className="text-sm">
-              {target && target !== "web"
-                ? "点「运行」开始在所选设备上预览"
-                : platformItems.length
-                  ? "选择上方设备，点「运行」开始预览"
-                  : `${form === "ios" ? "iOS" : "Android"} 平台暂未发现设备——可在上方选「Web 壳」用浏览器预览`}
+              {devices === null
+                ? "正在检测设备…"
+                : target && target !== "web"
+                  ? "点「运行」开始在所选设备上预览"
+                  : platformItems.length
+                    ? "选择上方设备，点「运行」开始预览"
+                    : `${form === "ios" ? "iOS" : "Android"} 平台暂未发现设备——可在上方选「Web 壳」用浏览器预览`}
             </p>
             <p className="text-xs text-muted-foreground/70">
-              {target && target !== "web"
-                ? "运行中可点击镜像画面直接交互"
-                : platformItems.length
-                  ? `已发现 ${platformItems.length} 台${form === "ios" ? "iOS" : "Android"}设备（${platformItems[0].name} 等），默认已选中`
-                  : `插上${form === "ios" ? " iPhone 或启动 Xcode 模拟器" : "手机或启动 Android 模拟器"}后会自动出现在列表`}
+              {devices === null
+                ? "首次扫描需要几秒（flutter/adb/simctl 三路发现）"
+                : target && target !== "web"
+                  ? "运行中可点击镜像画面直接交互"
+                  : platformItems.length
+                    ? `已发现 ${platformItems.length} 台${form === "ios" ? "iOS" : "Android"}设备（${platformItems[0].name} 等），默认已选中`
+                    : `插上${form === "ios" ? " iPhone 或启动 Xcode 模拟器" : "手机或启动 Android 模拟器"}后会自动出现在列表`}
             </p>
           </div>
         )}
