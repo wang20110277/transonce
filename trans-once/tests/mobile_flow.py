@@ -381,7 +381,8 @@ DEV001          offline
         tap_cmds = [c for c in adb_calls if "input" in c and "tap" in c]
         check("android tap invoked adb input tap", len(tap_cmds) == 1 and taps_args(tap_cmds[0]) == ["540", "1200"], str(tap_cmds))
         wm.stop(fl_android)
-    # 分辨率读取失败拒绝。
+    # 分辨率读取失败拒绝（先清模块级分辨率缓存——上一用例已缓存成功值）。
+    wm._SCREEN_SIZE_CACHE.clear()
     with patch.object(wm.shutil, "which", lambda name: "/usr/local/bin/adb"), \
          patch.object(wm.subprocess, "Popen", _fake_popen), \
          patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeAdbProc(1, "")), \

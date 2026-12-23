@@ -46,6 +46,12 @@ LOG_TAIL_BYTES = 8 * 1024
 # 帧泵节流（秒）：拍帧间隔下限——adb screencap 单帧 100–300ms，1.5s 一帧
 # 平衡 CPU 与流畅度（够确认界面长相；交互预览是 v2 的事）。
 FRAME_INTERVAL_SECONDS = 1.5
+# screencap 单次超时（秒）：拿不到帧就跳过本轮——实测模拟器单帧 3–4s
+# （渲染慢），超时须盖过真实耗时，否则帧泵永远空转；让路主要靠 pending-tap
+# 跳帧 + tap 侧重试，不靠压缩截图超时。
+SCREENCAP_TIMEOUT_SECONDS = 8.0
+# tap / wm size 命令超时（秒）：排队 + 执行，取帧让路后仍给足余量。
+TAP_TIMEOUT_SECONDS = 12.0
 # 单帧尺寸上限（字节）：异常大图（截图失败输出文本）丢弃。
 FRAME_MAX_BYTES = 4 * 1024 * 1024
 
@@ -59,6 +65,25 @@ _process_lock = threading.Lock()
 _processes: dict[str, dict] = {}
 # key = workdir → flutter pub get 安装任务。
 _installs: dict[str, dict] = {}
+# Android 交互让路标记：tap 全程置位（per device），帧泵看到即跳过本轮拍帧——
+# adb server 对同一设备的命令是串行队列，screencap 长连接会把 input tap 饿到超时。
+_PENDING_TAP_LOCK = threading.Lock()
+_PENDING_TAP_DEVICES: set[str] = set()
+# 设备分辨率缓存（key = device_id → (w, h)）：tap 不再每次 wm size 排队。
+_SCREEN_SIZE_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _mark_pending_tap(device_id: str, on: bool) -> None:
+    with _PENDING_TAP_LOCK:
+        if on:
+            _PENDING_TAP_DEVICES.add(device_id)
+        else:
+            _PENDING_TAP_DEVICES.discard(device_id)
+
+
+def _tap_pending(device_id: str) -> bool:
+    with _PENDING_TAP_LOCK:
+        return device_id in _PENDING_TAP_DEVICES
 
 
 def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
@@ -267,27 +292,52 @@ def tap(workdir: Path, x: float, y: float) -> dict:
 
 
 def _tap_android(device_id: str, x: float, y: float) -> dict:
-    """Android 链路：adb input tap（后台注入，无窗口/焦点依赖）。"""
+    """Android 链路：adb input tap（后台注入，无窗口/焦点依赖）。
+
+    通道协调（2026-12-23 修复「没法交互」）：adb server 对同一设备的 shell
+    命令是串行队列，帧泵每 1.5s 一轮 `exec-out screencap` 长连接会占住队列，
+    tap 的 wm size/input tap 排队 5s 超时 → 500 → 前端点击无响应。三个手段：
+    1. pending-tap 标记：tap 全程置位，帧泵看到即跳过本轮拍帧（让路）；
+    2. 分辨率缓存（_SCREEN_SIZE_CACHE）：wm size 只查一次，tap 只剩一条命令；
+    3. 超时 12s + 失败自动重试一次（帧泵正在流式拍帧时也能挤过去）。"""
     adb = shutil.which("adb")
     if not adb:
         raise ValueError("宿主机未安装 adb 命令——Android 交互注入需要 platform-tools")
-    # 分辨率发现（wm size）：失败用帧图 9:19.5 兜底比例不合适——直接报错更诚实。
+    # 分辨率发现（wm size）：带缓存（分辨率不常变），失败用帧图 9:19.5 兜底
+    # 比例不合适——直接报错更诚实。
+    _mark_pending_tap(device_id, True)
+    try:
+        cached = _SCREEN_SIZE_CACHE.get(device_id)
+        if cached:
+            w, h = cached
+        else:
+            w, h = _wm_size(adb, device_id)
+            _SCREEN_SIZE_CACHE[device_id] = (w, h)
+        abs_x, abs_y = int(w * x), int(h * y)
+        last_rc: int | None = None
+        for _attempt in range(2):
+            proc = subprocess.run(
+                [adb, "-s", device_id, "shell", "input", "tap", str(abs_x), str(abs_y)],  # noqa: S603 — argv 白名单
+                capture_output=True, timeout=TAP_TIMEOUT_SECONDS, check=False,
+            )
+            last_rc = proc.returncode
+            if proc.returncode == 0:
+                return {"ok": True, "x": abs_x, "y": abs_y}
+        raise ValueError(f"点击注入失败（adb input tap exit {last_rc}）")
+    finally:
+        _mark_pending_tap(device_id, False)
+
+
+def _wm_size(adb: str, device_id: str) -> tuple[int, int]:
+    """设备分辨率（adb shell wm size），超时放宽（帧泵并发时排队久）。"""
     proc = subprocess.run(
         [adb, "-s", device_id, "shell", "wm", "size"],  # noqa: S603 — argv 白名单
-        capture_output=True, timeout=5, check=False, text=True,
+        capture_output=True, timeout=TAP_TIMEOUT_SECONDS, check=False, text=True,
     )
     m = re.search(r"(\d+)x(\d+)", proc.stdout or "")
     if proc.returncode != 0 or not m:
         raise ValueError(f"无法读取设备分辨率（adb wm size）——设备在线吗？{device_id}")
-    w, h = int(m.group(1)), int(m.group(2))
-    abs_x, abs_y = int(w * x), int(h * y)
-    proc = subprocess.run(
-        [adb, "-s", device_id, "shell", "input", "tap", str(abs_x), str(abs_y)],  # noqa: S603 — argv 白名单
-        capture_output=True, timeout=5, check=False,
-    )
-    if proc.returncode != 0:
-        raise ValueError(f"点击注入失败（adb input tap exit {proc.returncode}）")
-    return {"ok": True, "x": abs_x, "y": abs_y}
+    return int(m.group(1)), int(m.group(2))
 
 
 def _tap_ios_simulator(x: float, y: float) -> dict:
@@ -479,6 +529,12 @@ def _pump_frames(entry: dict) -> None:
     entry["pump"] = stop_event
     try:
         while not stop_event.is_set() and entry["proc"].poll() is None:
+            # 交互让路（Android）：有 tap 在途时跳过本轮拍帧——adb server 对
+            # 同一设备的命令串行排队，screencap 占住通道会把 input tap 饿到
+            # 超时（用户点击镜像无响应）。交互通常 <1s，跳一两帧无感。
+            if platform == "android" and _tap_pending(dev_id):
+                stop_event.wait(0.3)
+                continue
             frame = _capture_frame(dev_id, platform, chains)
             if frame:
                 entry["frame"] = frame
@@ -513,7 +569,7 @@ def _screencap_adb(dev_id: str) -> bytes | None:
     try:
         proc = subprocess.run(
             argv,  # noqa: S603 — argv 白名单形态
-            capture_output=True, timeout=10, check=False,
+            capture_output=True, timeout=SCREENCAP_TIMEOUT_SECONDS, check=False,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return None
