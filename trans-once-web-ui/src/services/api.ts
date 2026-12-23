@@ -400,7 +400,8 @@ export const api = {
     /** 拉帧（带认证）：返回 blob 供 <img> 渲染（URL.createObjectURL）。 */
     mobileFrame: async (tid: string, root: string): Promise<string | null> => {
       const token = getToken();
-      const url = `${BASE}/api/tenants/${tid}/workspace/mobile/frame?root=${encodeURIComponent(root)}&t=${Date.now()}`;
+      // BASE 已是 /api——曾写成 `${BASE}/api/...` 双前缀 404，镜像永远等首帧。
+      const url = `${BASE}/tenants/${tid}/workspace/mobile/frame?root=${encodeURIComponent(root)}&t=${Date.now()}`;
       const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
       if (!res.ok) return null;
       return URL.createObjectURL(await res.blob());
