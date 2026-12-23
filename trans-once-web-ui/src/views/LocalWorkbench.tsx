@@ -659,7 +659,7 @@ export function LocalWorkbench({
               MobilePreview），两组件都常驻 keep-alive——hidden 切走不卸载
               （运行中的预览进程、iframe、帧缓存全保留）。 */}
           <Preview hidden={tab !== "preview" || form !== "web"} tid={tid ?? ""} path={previewPath} refreshKey={refreshKey} root={workdir || undefined} devActivateKey={devActivateKey} />
-          <MobilePreview hidden={tab !== "preview" || form === "web"} tid={tid ?? ""} root={workdir || null} activateKey={mobileActivateKey} />
+          <MobilePreview hidden={tab !== "preview" || form === "web"} tid={tid ?? ""} root={workdir || null} form={form} activateKey={mobileActivateKey} />
         </div>
       </section>
       )}

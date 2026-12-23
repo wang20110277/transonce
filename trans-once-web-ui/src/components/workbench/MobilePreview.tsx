@@ -1,13 +1,13 @@
 // 移动预览面板（Studio Android/iOS 形态的「预览」页签）。
+//   目标一次选择：单个「预览目标」下拉涵盖所有设备 + Web 壳降级项，
+//   选完直接点「运行」——模式（镜像/Web 壳）由所选目标推导，不再单独切；
+//   视口壳（iPhone/Pixel 外观）跟随 Studio 形态自动走，不再手动选。
 //   L1 设备镜像：后端 flutter run -d <id> + adb/simctl 拍帧，前端带认证
-//   fetch 拉帧转 blob URL 渲染（长轮询 frame-wait 逐帧刷新）；
-//   L2 Web 壳：flutter run -d chrome 的端口直连 iframe（复用 Preview 的
-//   运行模式渲染方式）。
-// 视口壳：iPhone（390×844 / 19.5:9 圆角刘海）与 Pixel（412×915）两档 CSS
-// 壳——只包镜像画面与 iframe，不影响帧拉取节奏。
+//   fetch 拉帧转 blob URL 渲染（长轮询 frame-wait 逐帧刷新），点击镜像即交互；
+//   L2 Web 壳：flutter run -d chrome 的端口直连 iframe。
 // keep-alive：hidden 切走时停轮询定时器，预览进程与已拉帧保留。
-import { useEffect, useRef, useState } from "react";
-import { Eye, Loader2, Play, RefreshCw, Smartphone, Square, Terminal } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Eye, Globe, Loader2, Play, RefreshCw, Smartphone, Square, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
 import type { DeviceList, MobilePreviewStatus } from "../../types";
@@ -20,29 +20,42 @@ const PHONE_SHELLS = {
 export function MobilePreview({
   tid,
   root,
+  form,
   activateKey = 0,
   hidden = false,
 }: {
   tid: string;
   /** 本机工作目录（绝对路径，经后端白名单锚定）。 */
   root: string | null;
+  /** Studio 形态（android/ios）——决定视口壳外观与设备默认排序。 */
+  form: "web" | "android" | "ios";
   /** 聊天「启动并预览」（mobilepreview 动作）激活信号。 */
   activateKey?: number;
   hidden?: boolean;
 }) {
   const [status, setStatus] = useState<MobilePreviewStatus | null>(null);
   const [devices, setDevices] = useState<DeviceList | null>(null);
-  const [deviceId, setDeviceId] = useState<string>("");
-  const [mode, setMode] = useState<"mirror" | "web">("mirror");
+  // 预览目标："" = 未选；"web" = Web 壳；其余 = 设备 id。
+  const [target, setTarget] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
-  const [shell, setShell] = useState<"ios" | "android">("android");
   const [showLog, setShowLog] = useState(false);
   const statusRef = useRef<MobilePreviewStatus | null>(null);
   const pendingRevokeRef = useRef<string | null>(null);
   const tappingRef = useRef(false);
   statusRef.current = status;
+
+  const platform = form === "ios" ? "ios" : "android";
+  const shellSpec = PHONE_SHELLS[platform];
+
+  // 目标下拉条目：本形态设备在前（同名平台优先），跨平台设备垫底，Web 壳永远可选。
+  const targetItems = useMemo(() => {
+    const items = devices?.items ?? [];
+    const same = items.filter((d) => d.platform === platform);
+    const other = items.filter((d) => d.platform !== platform);
+    return [...same, ...other];
+  }, [devices, platform]);
 
   // root 变化（切对话/工作目录）时复位运行状态。
   useEffect(() => {
@@ -60,12 +73,17 @@ export function MobilePreview({
     const load = () => api.workspace.devices(tid).then((d) => {
       if (!alive) return;
       setDevices(d);
-      setDeviceId((cur) => cur || d.items[0]?.id || "");
+      // 目标未选时默认选本形态第一台设备；一台都没有时留空（空态引导 Web 壳）。
+      setTarget((cur) => {
+        if (cur) return cur;
+        const first = d.items.find((i) => i.platform === platform);
+        return first?.id ?? "";
+      });
     }).catch(() => {});
     load();
     const timer = setInterval(load, 30000);
     return () => { alive = false; clearInterval(timer); };
-  }, [tid]);
+  }, [tid, platform]);
 
   // 聊天驱动激活：拉一次状态（starting/installing 则进入轮询）。
   useEffect(() => {
@@ -139,7 +157,9 @@ export function MobilePreview({
     if (!tid || !root || busy) return;
     setBusy(true);
     setError(null);
-    api.workspace.mobileStart(tid, root, mode, deviceId || undefined)
+    // 目标一次选择：web → Web 壳模式；设备 id → 镜像模式（后端重启换目标的预览）。
+    const mode = target === "web" ? "web" : "mirror";
+    api.workspace.mobileStart(tid, root, mode, target === "web" ? undefined : target || undefined)
       .then(setStatus)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setBusy(false));
@@ -158,72 +178,47 @@ export function MobilePreview({
   const running = status?.status === "running";
   const pending = status?.status === "starting" || status?.status === "installing";
   const webUrl = running && status?.mode === "web" && status.port != null ? `http://127.0.0.1:${status.port}/` : null;
-  const shellSpec = PHONE_SHELLS[shell];
-  const defaultDevice = devices?.items.find((d) => d.id === deviceId) ?? null;
+  const activeDevice = useMemo(
+    () => devices?.items.find((d) => d.id === (status?.deviceId ?? "")) ?? null,
+    [devices, status?.deviceId],
+  );
 
   return (
     <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
-      {/* 工具行：状态 + 模式/设备选择 + 运行/停止 */}
+      {/* 工具行：状态 + 预览目标（一次选择）+ 运行/停止 */}
       <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0 flex-wrap">
         {running ? <Play className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : pending ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Smartphone className="w-3.5 h-3.5 text-muted-foreground shrink-0" />}
         <p className="text-xs font-medium truncate flex-1 min-w-[80px]" title={root ?? ""}>
           {running
-            ? status?.mode === "web" ? "Flutter Web 预览" : `设备镜像 · ${defaultDevice?.name ?? status?.deviceId ?? ""}`
+            ? status?.mode === "web" ? "Flutter Web 预览" : `设备镜像 · ${activeDevice?.name ?? status?.deviceId ?? ""}`
             : pending ? "移动预览启动中…" : "移动预览"}
-          {running && <span className="text-muted-foreground font-normal">（{status?.mode === "web" ? "L2 Web 壳" : "L1 镜像"}）</span>}
+          {running && <span className="text-muted-foreground font-normal">（{status?.mode === "web" ? "Web 壳" : "镜像"}）</span>}
         </p>
-        {/* 模式切换：镜像（默认）/ Web 壳——未运行时可切 */}
+        {/* 预览目标：设备 + Web 壳一次选完（运行中只展示、不可切——先停止） */}
         {!running && !pending && (
-          <div className="flex items-center rounded-lg border p-0.5 text-xs shrink-0">
-            <button
-              onClick={() => setMode("mirror")}
-              className={`rounded-md px-2 py-1 transition-colors ${mode === "mirror" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-              title="在设备/模拟器上运行并镜像屏幕"
+          <div className="flex items-center gap-1.5 shrink-0">
+            <select
+              value={target}
+              onChange={(e) => setTarget(e.target.value)}
+              className="h-6 max-w-[200px] rounded-md border bg-background px-1.5 text-[11px] outline-none shrink-0"
+              title="预览目标：设备镜像或 Web 壳"
             >
-              镜像
-            </button>
-            <button
-              onClick={() => setMode("web")}
-              className={`rounded-md px-2 py-1 transition-colors ${mode === "web" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-              title="无设备时用 Flutter Web 预览（降级）"
-            >
-              Web 壳
-            </button>
+              <option value="">选择预览目标…</option>
+              {targetItems.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.platform === platform ? "" : "［跨平台］"}{d.name}
+                  （{d.type === "emulator" ? "模拟器" : "真机"}{d.state === "Shutdown" ? " · 未启动" : ""}）
+                </option>
+              ))}
+              <option value="web">Web 壳（无设备时用浏览器预览）</option>
+            </select>
           </div>
         )}
-        {/* 设备下拉（镜像模式） */}
-        {!running && !pending && mode === "mirror" && (
-          <select
-            value={deviceId}
-            onChange={(e) => setDeviceId(e.target.value)}
-            className="h-6 max-w-[150px] rounded-md border bg-background px-1.5 text-[11px] outline-none shrink-0"
-            title="选择目标设备"
-          >
-            <option value="">自动选择</option>
-            {(devices?.items ?? []).map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}（{d.type === "emulator" ? "模拟器" : "真机"}{d.state === "Shutdown" ? " · 未启动" : ""}）
-              </option>
-            ))}
-          </select>
+        {running && status?.mode === "mirror" && (
+          <p className="text-[11px] text-muted-foreground truncate max-w-[200px] shrink-0" title="当前预览目标">
+            {activeDevice?.name ?? status?.deviceId ?? ""}
+          </p>
         )}
-        {/* 视口壳切换（iOS/Android 外观） */}
-        <div className="flex items-center rounded-lg border p-0.5 text-xs shrink-0">
-          <button
-            onClick={() => setShell("ios")}
-            className={`rounded-md px-2 py-1 transition-colors ${shell === "ios" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            title="iPhone 壳 390×844"
-          >
-            iPhone
-          </button>
-          <button
-            onClick={() => setShell("android")}
-            className={`rounded-md px-2 py-1 transition-colors ${shell === "android" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            title="Pixel 壳 412×915"
-          >
-            Pixel
-          </button>
-        </div>
         {running ? (
           <Button
             variant="ghost" size="sm" className="h-6 px-2 text-[11px] text-rose-500 hover:text-rose-600 shrink-0"
@@ -237,8 +232,8 @@ export function MobilePreview({
         ) : (
           <Button
             variant="ghost" size="sm" className="h-6 px-2 text-[11px] shrink-0"
-            disabled={!tid || !root || busy || pending}
-            title={root ? "flutter run 启动移动预览" : "先在左上角选择本机工作目录"}
+            disabled={!tid || !root || busy || pending || !target}
+            title={root ? "在所选目标上运行移动预览" : "先在左上角选择本机工作目录"}
             onClick={start}
           >
             {busy || pending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
@@ -255,7 +250,7 @@ export function MobilePreview({
       {/* 工具链引导（flutter/adb 均缺席时） */}
       {devices && !devices.toolchains.flutter && (
         <div className="mx-2 my-1 text-[10px] text-amber-600 dark:text-amber-400 bg-amber-500/10 rounded px-2 py-1">
-          宿主机未安装 flutter 命令——镜像预览需要 Flutter SDK；已装时可勾选「Web 壳」用浏览器预览。
+          宿主机未安装 flutter 命令——镜像预览需要 Flutter SDK；已装时可选「Web 壳」用浏览器预览。
         </div>
       )}
 
@@ -298,9 +293,10 @@ export function MobilePreview({
             />
           </div>
         ) : running && status?.mode === "mirror" ? (
-          /* L1 镜像：手机壳容器包帧图（margin auto 居中，溢出可滚动）。 */
+          /* L1 镜像：手机壳容器包帧图（margin auto 居中，溢出可滚动）。
+             视口壳跟随 Studio 形态（android=Pixel / ios=iPhone），不手动切。 */
           <div
-            className={`my-6 mx-auto relative bg-zinc-900 border-[10px] ${shell === "ios" ? "rounded-[2.2rem]" : "rounded-[1.4rem]"} border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0`}
+            className={`my-6 mx-auto relative bg-zinc-900 border-[10px] ${platform === "ios" ? "rounded-[2.2rem]" : "rounded-[1.4rem]"} border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0`}
             style={{ width: shellSpec.w, height: shellSpec.h, maxWidth: "calc(100% - 16px)" }}
           >
             {frameUrl ? (
@@ -336,18 +332,22 @@ export function MobilePreview({
                 <p className="text-xs">等待首帧…</p>
               </div>
             )}
-            {shell === "ios" && (
+            {platform === "ios" && (
               <div className="absolute top-1.5 left-1/2 -translate-x-1/2 w-24 h-5 bg-zinc-900 rounded-full" />
             )}
           </div>
         ) : (
           <div className="min-h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
-            <Smartphone className="w-10 h-10 text-muted-foreground/40" />
-            <p className="text-sm">点「运行」在设备或 Web 壳上预览 Flutter 应用</p>
+            {target === "web" ? <Globe className="w-10 h-10 text-muted-foreground/40" /> : <Smartphone className="w-10 h-10 text-muted-foreground/40" />}
+            <p className="text-sm">
+              {targetItems.length
+                ? "选择上方预览目标，点「运行」开始预览"
+                : "未发现在线设备——可在上方选「Web 壳」用浏览器预览"}
+            </p>
             <p className="text-xs text-muted-foreground/70">
-              {devices?.items.length
-                ? `已发现 ${devices.items.length} 台在线设备（${devices.items[0].name} 等）`
-                : "未发现在线设备——可改用「Web 壳」预览"}
+              {targetItems.length
+                ? `已发现 ${targetItems.length} 台设备（${targetItems[0].name} 等）`
+                : "插上手机或启动模拟器后会自动出现在目标列表"}
             </p>
           </div>
         )}

@@ -91,8 +91,14 @@ def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
         if existing:
             current = _live_status(existing)
             if current["status"] != "stopped":
-                return current
-            _processes.pop(key, None)
+                # 幂等例外：同进程活着但目标（mode/device）变了 → 先停旧的
+                # 再拉新的（2026-12-23 实测踩坑：旧的超时 web 预览会把新的
+                # mirror 请求原样吞掉，用户以为切了模式实际还是旧预览）。
+                same_target = existing.get("mode") == mode and (existing.get("device_id") or None) == (device_id or None)
+                if same_target:
+                    return current
+                _terminate(existing)
+                _processes.pop(key, None)
 
         # 依赖缺口：.dart_tool 缺失（没跑过 pub get）或 pubspec.lock 比声明旧。
         install = _installs.get(key)
