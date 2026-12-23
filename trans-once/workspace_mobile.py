@@ -227,35 +227,69 @@ def latest_frame(workdir: Path) -> bytes | None:
 
 
 def tap(workdir: Path, x: float, y: float) -> dict:
-    """镜像预览交互：把镜像相对坐标 (0..1) 点击到模拟器屏幕。
+    """镜像预览交互：把镜像相对坐标 (0..1) 点击到设备屏幕。
 
-    iOS 模拟器没有 simctl 触控子命令（adb 有 input tap、simctl 没有），
-    实测（2026-12-23）合成鼠标事件必须投给焦点窗口——进程定向方案
-    （CGEventPostToPid / kCGEventTargetUnixProcessID / 窗口移出屏幕）全部
-    无法送达（EventDispatch 日志 0 条）。唯一可靠链路：
-    记原前台 app → activate Simulator → 350ms → CGEvent 点击 → 350ms →
-    activate 还原原前台 app。窗口短暂弹到前台 <1s 后自动退回（用户
-    正盯着预览镜像，视觉上只是一闪）。
+    平台分链路（镜像的设备类型由 device_id 形态判定）：
 
-    几何换算：System Events 读 Simulator 窗口的屏幕区域（AXGroup），
-    (x, y) 相对坐标 × 区域大小 + 区域原点 = 屏幕绝对坐标。"""
-    import workspace_project
+    - Android（emulator-xxx / 序列号）：`adb -s <id> shell input tap x y`
+      ——官方触控注入，后台直达（InputManager 层），零弹窗、零焦点依赖，
+      与帧泵（screencap）同一条 adb 通道。坐标按设备实际分辨率换算：
+      `adb shell wm size` → "Physical size: 1080x2400"。
 
+    - iOS 模拟器（UDID）：simctl 无触控子命令，合成鼠标事件只投焦点
+      窗口（CGEventPostToPid / targetUnixProcessID / 移窗全部实测无效），
+      唯一可靠链路：记原前台 app → activate Simulator → 350ms →
+      CGEvent 点击（bin/tap）→ 350ms → activate 还原原前台 app。
+      窗口短暂到前台 <1s 后自动退回。
+
+    坐标语义统一：x/y 是相对镜像画面的 0..1，按目标设备分辨率/屏幕
+    区域换算成绝对像素后注入。"""
     key = str(workdir)
     with _process_lock:
         entry = _processes.get(key)
     if not entry or entry.get("mode") != "mirror":
         raise ValueError("移动预览未在镜像模式运行——先启动镜像预览再交互")
     device_id = entry.get("device_id") or ""
-    if not re.fullmatch(r"[0-9A-Fa-f-]{36}", device_id):
-        raise ValueError("交互暂只支持 iOS 模拟器镜像")
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        raise ValueError("点击坐标越界（应为 0..1 相对坐标）")
 
+    if device_id.startswith("emulator-") or (device_id and device_id.replace("-", "").isdigit()):
+        return _tap_android(device_id, x, y)
+    if re.fullmatch(r"[0-9A-Fa-f-]{36}", device_id):
+        return _tap_ios_simulator(x, y)
+    raise ValueError("无法识别镜像设备类型——交互暂支持 Android 设备与 iOS 模拟器")
+
+
+def _tap_android(device_id: str, x: float, y: float) -> dict:
+    """Android 链路：adb input tap（后台注入，无窗口/焦点依赖）。"""
+    adb = shutil.which("adb")
+    if not adb:
+        raise ValueError("宿主机未安装 adb 命令——Android 交互注入需要 platform-tools")
+    # 分辨率发现（wm size）：失败用帧图 9:19.5 兜底比例不合适——直接报错更诚实。
+    proc = subprocess.run(
+        [adb, "-s", device_id, "shell", "wm", "size"],  # noqa: S603 — argv 白名单
+        capture_output=True, timeout=5, check=False, text=True,
+    )
+    m = re.search(r"(\d+)x(\d+)", proc.stdout or "")
+    if proc.returncode != 0 or not m:
+        raise ValueError(f"无法读取设备分辨率（adb wm size）——设备在线吗？{device_id}")
+    w, h = int(m.group(1)), int(m.group(2))
+    abs_x, abs_y = int(w * x), int(h * y)
+    proc = subprocess.run(
+        [adb, "-s", device_id, "shell", "input", "tap", str(abs_x), str(abs_y)],  # noqa: S603 — argv 白名单
+        capture_output=True, timeout=5, check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"点击注入失败（adb input tap exit {proc.returncode}）")
+    return {"ok": True, "x": abs_x, "y": abs_y}
+
+
+def _tap_ios_simulator(x: float, y: float) -> dict:
+    """iOS 模拟器链路：activate → CGEvent 注入 → 还焦点（详见 tap 文档）。"""
     bounds = _simulator_screen_bounds()
     if bounds is None:
         raise ValueError("无法定位 Simulator 窗口屏幕区域——请确保 Simulator.app 已打开")
     sx, sy, sw, sh = bounds
-    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-        raise ValueError("点击坐标越界（应为 0..1 相对坐标）")
     abs_x, abs_y = sx + sw * x, sy + sh * y
 
     tap_bin = Path(__file__).parent / "bin" / "tap"

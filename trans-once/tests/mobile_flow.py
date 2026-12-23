@@ -344,6 +344,69 @@ DEV001          offline
     except ValueError as e:
         check("tap requires running mirror session", "镜像" in str(e))
 
+    # Android 链路：adb input tap（后台注入、零弹窗）。
+    def taps_args(argv: list[str]) -> list[str]:
+        """取 adb input tap 的坐标参数（argv 尾两元素）。"""
+        return [str(v) for v in argv[-2:]]
+
+    fl_android = tmp / "flutter-android-tap"
+    fl_android.mkdir()
+    (fl_android / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+    (fl_android / ".dart_tool").mkdir()
+    (fl_android / "pubspec.lock").write_text("{}", encoding="utf-8")
+
+    class _FakeAdbProc:
+        def __init__(self, rc, out):
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = ""
+
+    adb_calls: list[list[str]] = []
+
+    def _fake_adb_run(argv, **kw):
+        adb_calls.append(argv)
+        if "wm" in argv and "size" in argv:
+            return _FakeAdbProc(0, "Physical size: 1080x2400\n")
+        return _FakeAdbProc(0, "")
+
+    with patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.shutil, "which", lambda name: f"/usr/local/bin/{name}" if name in ("flutter", "adb") else None), \
+         patch.object(wm.subprocess, "run", _fake_adb_run), \
+         patch.object(wm, "_pump_frames", lambda entry: None), \
+         patch.object(wm, "_consume_output", lambda entry: None):
+        wm.start(fl_android, "mirror", "emulator-5554")
+        adb_calls.clear()
+        r = wm.tap(fl_android, 0.5, 0.5)
+        check("android tap returns ok with pixel coords", r.get("ok") is True and r.get("x") == 540 and r.get("y") == 1200, str(r))
+        tap_cmds = [c for c in adb_calls if "input" in c and "tap" in c]
+        check("android tap invoked adb input tap", len(tap_cmds) == 1 and taps_args(tap_cmds[0]) == ["540", "1200"], str(tap_cmds))
+        wm.stop(fl_android)
+    # 分辨率读取失败拒绝。
+    with patch.object(wm.shutil, "which", lambda name: "/usr/local/bin/adb"), \
+         patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeAdbProc(1, "")), \
+         patch.object(wm, "_pump_frames", lambda entry: None), \
+         patch.object(wm, "_consume_output", lambda entry: None):
+        wm.start(fl_android, "mirror", "emulator-5554")
+        try:
+            wm.tap(fl_android, 0.5, 0.5)
+            check("android tap fails on wm size error", False, "no raise")
+        except ValueError as e:
+            check("android tap fails on wm size error", "分辨率" in str(e))
+        wm.stop(fl_android)
+    # adb 缺席拒绝。
+    with patch.object(wm.shutil, "which", lambda name: "/usr/local/bin/flutter" if name == "flutter" else None), \
+         patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm, "_pump_frames", lambda entry: None), \
+         patch.object(wm, "_consume_output", lambda entry: None):
+        wm.start(fl_android, "mirror", "emulator-5554")
+        try:
+            wm.tap(fl_android, 0.5, 0.5)
+            check("android tap fails without adb", False, "no raise")
+        except ValueError as e:
+            check("android tap fails without adb", "adb" in str(e))
+        wm.stop(fl_android)
+
     # --- runserver 意图路由（orchestration 联动） ---------------------------
     print("[runserver intent: routes to mobile link]")
     import orchestration as orch
