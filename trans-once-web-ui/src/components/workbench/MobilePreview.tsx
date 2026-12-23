@@ -49,12 +49,12 @@ export function MobilePreview({
   const platform = form === "ios" ? "ios" : "android";
   const shellSpec = PHONE_SHELLS[platform];
 
-  // 目标下拉条目：本形态设备在前（同名平台优先），跨平台设备垫底，Web 壳永远可选。
-  const targetItems = useMemo(() => {
+  // 设备下拉条目：只列本形态平台的设备（Android 形态只列 Android 设备，
+  // iOS 形态只列 iOS 模拟器）——跨平台设备不混进来，选择即所见；
+  // Web 壳作为兜底项固定在末尾（无设备时的降级选项，须显式选）。
+  const platformItems = useMemo(() => {
     const items = devices?.items ?? [];
-    const same = items.filter((d) => d.platform === platform);
-    const other = items.filter((d) => d.platform !== platform);
-    return [...same, ...other];
+    return items.filter((d) => d.platform === platform);
   }, [devices, platform]);
 
   // root 变化（切对话/工作目录）时复位运行状态。
@@ -73,20 +73,22 @@ export function MobilePreview({
     const load = () => api.workspace.devices(tid).then((d) => {
       if (!alive) return;
       setDevices(d);
-      // 目标未选时默认选本形态第一台设备；一台都没有时留空（空态引导 Web 壳）。
+      // 默认目标：本形态平台第一台【在线】设备（模拟器优先于真机）；
+      // 全离线时退第一台同平台设备（iOS 可按需 boot，Android 拉起会失败
+      // 但用户可显式选）；一台同平台设备都没有 → 空（须显式选 Web 壳）。
       setTarget((cur) => {
-        if (cur) {
-          // 形态切换清残留：cur 是另一平台的设备（从 iOS 形态切到 Android 等），
-          // 或 cur 已不在线（拔掉的设备）→ 清空走默认选取。
-          const hit = d.items.find((i) => i.id === cur);
-          if (cur !== "web" && (!hit || hit.platform !== platform)) {
-            const first = d.items.find((i) => i.platform === platform);
-            return first?.id ?? "";
-          }
-          return cur;
-        }
-        const first = d.items.find((i) => i.platform === platform);
-        return first?.id ?? "";
+        const pick = () => {
+          const mine = d.items.filter((i) => i.platform === platform);
+          const online = mine.filter((i) => i.state !== "Shutdown");
+          const pool = online.length ? online : mine;
+          const emu = pool.find((i) => i.type === "emulator");
+          return (emu ?? pool[0])?.id ?? "";
+        };
+        if (!cur || cur === "web") return cur || pick();
+        // 形态切换清残留：cur 是另一平台的设备，或已不在线（拔掉）→ 重选默认。
+        const hit = d.items.find((i) => i.id === cur);
+        if (!hit || hit.platform !== platform) return pick();
+        return cur;
       });
     }).catch(() => {});
     load();
@@ -203,23 +205,23 @@ export function MobilePreview({
             : pending ? "移动预览启动中…" : "移动预览"}
           {running && <span className="text-muted-foreground font-normal">（{status?.mode === "web" ? "Web 壳" : "镜像"}）</span>}
         </p>
-        {/* 预览目标：设备 + Web 壳一次选完（运行中只展示、不可切——先停止） */}
+        {/* 预览目标：本形态设备 + Web 壳（运行中只展示、不可切——先停止）。
+            下拉按形态分组：只列本平台设备并已赋默认值，Web 壳在末尾须显式选。 */}
         {!running && !pending && (
           <div className="flex items-center gap-1.5 shrink-0">
             <select
               value={target}
               onChange={(e) => setTarget(e.target.value)}
-              className="h-6 max-w-[200px] rounded-md border bg-background px-1.5 text-[11px] outline-none shrink-0"
-              title="预览目标：设备镜像或 Web 壳"
+              className="h-6 max-w-[220px] rounded-md border bg-background px-1.5 text-[11px] outline-none shrink-0"
+              title="预览目标：本平台设备或 Web 壳"
             >
-              <option value="">选择预览目标…</option>
-              {targetItems.map((d) => (
+              <option value="">{platformItems.length ? "选择设备…" : "本平台暂无设备"}</option>
+              {platformItems.map((d) => (
                 <option key={d.id} value={d.id}>
-                  {d.platform === platform ? "" : "［跨平台］"}{d.name}
-                  （{d.type === "emulator" ? "模拟器" : "真机"}{d.state === "Shutdown" ? " · 未启动" : ""}）
+                  {d.name}（{d.type === "emulator" ? "模拟器" : "真机"}{d.state === "Shutdown" ? " · 未启动" : ""}）
                 </option>
               ))}
-              <option value="web">Web 壳（无设备时用浏览器预览）</option>
+              <option value="web">Web 壳（浏览器预览）</option>
             </select>
           </div>
         )}
@@ -349,14 +351,18 @@ export function MobilePreview({
           <div className="min-h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
             {target === "web" ? <Globe className="w-10 h-10 text-muted-foreground/40" /> : <Smartphone className="w-10 h-10 text-muted-foreground/40" />}
             <p className="text-sm">
-              {targetItems.length
-                ? "选择上方预览目标，点「运行」开始预览"
-                : "未发现在线设备——可在上方选「Web 壳」用浏览器预览"}
+              {target && target !== "web"
+                ? "点「运行」开始在所选设备上预览"
+                : platformItems.length
+                  ? "选择上方设备，点「运行」开始预览"
+                  : `${form === "ios" ? "iOS" : "Android"} 平台暂未发现设备——可在上方选「Web 壳」用浏览器预览`}
             </p>
             <p className="text-xs text-muted-foreground/70">
-              {targetItems.length
-                ? `已发现 ${targetItems.length} 台设备（${targetItems[0].name} 等）`
-                : "插上手机或启动模拟器后会自动出现在目标列表"}
+              {target && target !== "web"
+                ? "运行中可点击镜像画面直接交互"
+                : platformItems.length
+                  ? `已发现 ${platformItems.length} 台${form === "ios" ? "iOS" : "Android"}设备（${platformItems[0].name} 等），默认已选中`
+                  : `插上${form === "ios" ? " iPhone 或启动 Xcode 模拟器" : "手机或启动 Android 模拟器"}后会自动出现在列表`}
             </p>
           </div>
         )}
