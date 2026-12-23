@@ -35,7 +35,7 @@ export function LocalWorkbench({
   const tid = tenant?.tenant.id ?? null;
   const session = useChatSession(tid);
   const { conversations, activeId, agent, newConversation, openConversation, refreshConversations, removeConversation, workdir, setWorkdir } = session;
-  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal" | "ssh">("editor");
+  const [tab, setTab] = useState<"editor" | "preview" | "diff" | "terminal" | "ssh">("preview");
   // Studio 工作台形态（Web / Android / iOS）：按项目识别自动切 + 手动覆盖
   // （FormSwitcher 持久化）。只影响预览面板，编辑器/终端/git 不动。
   const [form, setForm] = useState<StudioForm>("web");
@@ -482,6 +482,13 @@ export function LocalWorkbench({
           <FormSwitcher tid={tid ?? ""} root={workdir || null} form={form} onChange={setForm} />
           <div className="flex-1" />
           <div className="flex items-center rounded-lg border p-0.5 text-xs">
+            {/* 页签顺序：预览置首（工作台主场景是「看效果」，编辑其次）。 */}
+            <button
+              onClick={() => setTab("preview")}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "preview" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            >
+              <Eye className="w-3.5 h-3.5" /> 预览
+            </button>
             <button
               onClick={() => setTab("editor")}
               className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "editor" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
@@ -497,12 +504,6 @@ export function LocalWorkbench({
                 <GitBranch className="w-3.5 h-3.5" /> 差异
               </button>
             )}
-            <button
-              onClick={() => setTab("preview")}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${tab === "preview" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
-            >
-              <Eye className="w-3.5 h-3.5" /> 预览
-            </button>
             <button
               onClick={() => setTab("terminal")}
               title={`终端（PTY）${workdir ? ` · ${workdir}` : " · 沙箱工作区"}`}

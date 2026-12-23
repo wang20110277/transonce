@@ -1388,14 +1388,29 @@ def _handle_mobile_runserver(
     devices = workspace_project.list_devices()
     chains = devices["toolchains"]
     items = devices["items"]
-    # 设备优先级：模拟器 > 真机（预览场景模拟器最稳）；iOS 只在 xcodebuild 在。
+    # 设备选择按「项目平台匹配 + 在线优先」（2026-12-23 修复：之前只按
+    # (type, name) 排序取第一个，iOS 模拟器名字字典序在前——Android 项目
+    # 聊天「启动并预览」会选中一台 Shutdown 的 iOS 模拟器，boot 失败或
+    # xcodebuild 缺席时退化 web 壳（Chrome），完全偏离用户预期）。
+    # 平台倾向：ios 项目 → ios；消息里点名 android/模拟器 → android；
+    # 其余（flutter/android 项目）默认 android。
+    message_l = message.lower()
+    ios_intent = project.get("form") == "ios" or "iphone" in message_l or "ios" in message_l
+    android_intent = any(k in message_l for k in ("android", "安卓", "emulator", "模拟器"))
+    project_platform = "ios" if (ios_intent and not (android_intent and project.get("form") != "ios")) else "android"
+    online = [d for d in items if d.get("state") != "Shutdown"]
+    wanted = [d for d in online if d["platform"] == project_platform]
+    pool = wanted or [d for d in items if d["platform"] == project_platform] or online
     preferred = None
-    emulators = [d for d in items if d["type"] == "emulator"]
-    physical = [d for d in items if d["type"] == "device"]
-    ios_available = chains.get("xcodebuild")
-    candidates = [d for d in (emulators or physical) if ios_available or d["platform"] == "android"]
-    if candidates:
-        preferred = candidates[0]
+    if pool:
+        emulators = [d for d in pool if d["type"] == "emulator"]
+        physical = [d for d in pool if d["type"] == "device"]
+        preferred = (emulators or physical)[0]
+        if not wanted:
+            # 平台匹配的设备全离线且无在线设备：iOS 模拟器可按需 boot，
+            # Android 模拟器/真机离线时 flutter 起不来 → 不硬选，降级 web。
+            if preferred["platform"] != "ios" or not chains.get("xcodebuild"):
+                preferred = None
 
     if not chains.get("flutter"):
         raise ValueError(

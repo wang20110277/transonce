@@ -75,7 +75,16 @@ export function MobilePreview({
       setDevices(d);
       // 目标未选时默认选本形态第一台设备；一台都没有时留空（空态引导 Web 壳）。
       setTarget((cur) => {
-        if (cur) return cur;
+        if (cur) {
+          // 形态切换清残留：cur 是另一平台的设备（从 iOS 形态切到 Android 等），
+          // 或 cur 已不在线（拔掉的设备）→ 清空走默认选取。
+          const hit = d.items.find((i) => i.id === cur);
+          if (cur !== "web" && (!hit || hit.platform !== platform)) {
+            const first = d.items.find((i) => i.platform === platform);
+            return first?.id ?? "";
+          }
+          return cur;
+        }
         const first = d.items.find((i) => i.platform === platform);
         return first?.id ?? "";
       });
