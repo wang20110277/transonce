@@ -230,11 +230,12 @@ def tap(workdir: Path, x: float, y: float) -> dict:
     """镜像预览交互：把镜像相对坐标 (0..1) 点击到模拟器屏幕。
 
     iOS 模拟器没有 simctl 触控子命令（adb 有 input tap、simctl 没有），
-    实测（2026-12-23）唯一可行链路是：activate Simulator 前台 →
-    CGEvent 合成左键点击（后端自带 bin/tap）→ 帧泵 1.5s 内拍出新帧。
-    鼠标事件按焦点路由：Simulator 不在前台时事件直接丢弃（EventDispatch
-    日志 0 条送达），所以必须短暂激活——注入完不抢回焦点，用户下次点
-    镜像外的窗口自然接管。
+    实测（2026-12-23）合成鼠标事件必须投给焦点窗口——进程定向方案
+    （CGEventPostToPid / kCGEventTargetUnixProcessID / 窗口移出屏幕）全部
+    无法送达（EventDispatch 日志 0 条）。唯一可靠链路：
+    记原前台 app → activate Simulator → 350ms → CGEvent 点击 → 350ms →
+    activate 还原原前台 app。窗口短暂弹到前台 <1s 后自动退回（用户
+    正盯着预览镜像，视觉上只是一闪）。
 
     几何换算：System Events 读 Simulator 窗口的屏幕区域（AXGroup），
     (x, y) 相对坐标 × 区域大小 + 区域原点 = 屏幕绝对坐标。"""
@@ -260,6 +261,8 @@ def tap(workdir: Path, x: float, y: float) -> dict:
     tap_bin = Path(__file__).parent / "bin" / "tap"
     if not tap_bin.is_file():
         raise ValueError("交互注入工具缺失（trans-once/bin/tap）——请重新构建部署")
+    # 记住原前台 app（注入完还焦点，Simulator 只短暂到前台）。
+    prev_app = _frontmost_bundle_id()
     # 前台化 + 注入（activate 是必要的：CGEvent 按焦点路由）。
     subprocess.run(
         ["osascript", "-e", 'tell application "Simulator" to activate'],  # noqa: S603 — 固定脚本
@@ -272,7 +275,33 @@ def tap(workdir: Path, x: float, y: float) -> dict:
     )
     if proc.returncode != 0:
         raise ValueError(f"点击注入失败（exit {proc.returncode}）")
+    # 还原焦点（mouseup 后 350ms 再还，事件序列已完整投递——实测 3 轮
+    # tab 交替 100% 命中）。Simulator 是原前台（用户正点镜像里的它）就不折腾。
+    if prev_app and prev_app != "com.apple.Simulator":
+        time.sleep(0.35)
+        subprocess.run(
+            ["osascript", "-e", f'tell application id "{prev_app}" to activate'],  # noqa: S603 — 固定脚本
+            capture_output=True, timeout=5, check=False,
+        )
     return {"ok": True, "x": round(abs_x, 1), "y": round(abs_y, 1)}
+
+
+def _frontmost_bundle_id() -> str | None:
+    """当前前台应用的 bundle id（None = 查询失败）。"""
+    script = (
+        'tell application "System Events" to get bundle identifier of '
+        "first application process whose frontmost is true"
+    )
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],  # noqa: S603 — 固定脚本
+            capture_output=True, timeout=5, check=False, text=True,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or "").strip() or None
 
 
 def _simulator_screen_bounds() -> tuple[int, int, int, int] | None:
