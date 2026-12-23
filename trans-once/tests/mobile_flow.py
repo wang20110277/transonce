@@ -284,6 +284,66 @@ DEV001          offline
     with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeRun(1, b"")):
         check("screencap nonzero rc dropped", wm._screencap_adb("emulator-5554") is None)
 
+    # --- tap 交互注入：几何换算 + 前置条件 ----------------------------------
+    print("[tap: mirror interaction injection]")
+
+    class _FakeProc2:
+        def __init__(self, rc, out=""):
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = ""
+
+    # _simulator_screen_bounds 解析 osascript 输出 "565, 113, 309, 670"。
+    with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeProc2(0, "565, 113, 309, 670")):
+        check("screen bounds parsed", wm._simulator_screen_bounds() == (565, 113, 309, 670), str(wm._simulator_screen_bounds()))
+    with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeProc2(1)):
+        check("screen bounds failure returns none", wm._simulator_screen_bounds() is None)
+    with patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeProc2(0, "junk")):
+        check("screen bounds junk returns none", wm._simulator_screen_bounds() is None)
+
+    # 镜像会话 + 相对坐标 → 绝对坐标换算 + tap 二进制被调。
+    tap_calls: list[list[str]] = []
+    fl_mirror = tmp / "flutter-mirror-tap"
+    fl_mirror.mkdir()
+    (fl_mirror / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+    (fl_mirror / ".dart_tool").mkdir()
+    (fl_mirror / "pubspec.lock").write_text("{}", encoding="utf-8")
+
+    def _fake_tap_run(argv, **kw):
+        tap_calls.append(argv)
+        return _FakeProc2(0, "565, 113, 309, 670")
+
+    import workspace_project as wproj
+    with patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.shutil, "which", lambda name: f"/usr/local/bin/{name}" if name == "flutter" else None), \
+         patch.object(wm, "_simulator_screen_bounds", lambda: (565, 113, 309, 670)), \
+         patch.object(wm.subprocess, "run", _fake_tap_run), \
+         patch.object(wm, "_pump_frames", lambda entry: None), \
+         patch.object(wm, "_consume_output", lambda entry: None), \
+         patch.object(wproj, "_boot_simulator", lambda udid: True), \
+         patch.object(wproj, "_wait_simulator_ready", lambda udid, timeout=60: True):
+        wm.start(fl_mirror, "mirror", "117AB54D-2256-411B-A8A1-E0A6932B1D66")
+        tap_calls.clear()  # boot 引导阶段的调用不计
+        r = wm.tap(fl_mirror, 0.5, 0.5)
+        check("tap returns ok with abs coords", r.get("ok") is True and r.get("x") == 719.5 and r.get("y") == 448.0, str(r))
+        tap_bin_calls = [c for c in tap_calls if c and str(c[0]).endswith("/bin/tap")]
+        check("tap invoked binary once", len(tap_bin_calls) == 1, str(tap_bin_calls))
+        # 越界拒绝（会话活着）。
+        try:
+            wm.tap(fl_mirror, 1.5, 0.5)
+            check("tap rejects out of range", False, "no raise")
+        except ValueError as e:
+            check("tap rejects out of range", "越界" in str(e))
+        wm.stop(fl_mirror)
+    # 无会话拒绝。
+    empty_dir = tmp / "flutter-no-session"
+    empty_dir.mkdir()
+    try:
+        wm.tap(empty_dir, 0.5, 0.5)
+        check("tap requires running mirror session", False, "no raise")
+    except ValueError as e:
+        check("tap requires running mirror session", "镜像" in str(e))
+
     # --- runserver 意图路由（orchestration 联动） ---------------------------
     print("[runserver intent: routes to mobile link]")
     import orchestration as orch

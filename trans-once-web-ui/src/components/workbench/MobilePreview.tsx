@@ -41,6 +41,7 @@ export function MobilePreview({
   const [showLog, setShowLog] = useState(false);
   const statusRef = useRef<MobilePreviewStatus | null>(null);
   const pendingRevokeRef = useRef<string | null>(null);
+  const tappingRef = useRef(false);
   statusRef.current = status;
 
   // root 变化（切对话/工作目录）时复位运行状态。
@@ -308,13 +309,25 @@ export function MobilePreview({
               <img
                 src={frameUrl}
                 alt="设备屏幕镜像"
-                className="w-full h-full object-cover"
+                title="点击画面与预览交互（注入到模拟器）"
+                className="w-full h-full object-cover cursor-pointer"
                 onLoad={() => {
                   const pending = pendingRevokeRef.current;
                   if (pending) {
                     pendingRevokeRef.current = null;
                     URL.revokeObjectURL(pending);
                   }
+                }}
+                onClick={(e) => {
+                  // 交互注入：点击镜像 → 相对坐标 POST tap → 后端换算 + CGEvent。
+                  if (!tid || !root || tappingRef.current) return;
+                  const rect = (e.target as HTMLImageElement).getBoundingClientRect();
+                  const x = (e.clientX - rect.left) / rect.width;
+                  const y = (e.clientY - rect.top) / rect.height;
+                  tappingRef.current = true;
+                  api.workspace.mobileTap(tid, root, x, y)
+                    .catch(() => {})
+                    .finally(() => { tappingRef.current = false; });
                 }}
               />
             ) : (

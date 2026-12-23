@@ -226,6 +226,88 @@ def latest_frame(workdir: Path) -> bytes | None:
         return entry.get("frame")
 
 
+def tap(workdir: Path, x: float, y: float) -> dict:
+    """镜像预览交互：把镜像相对坐标 (0..1) 点击到模拟器屏幕。
+
+    iOS 模拟器没有 simctl 触控子命令（adb 有 input tap、simctl 没有），
+    实测（2026-12-23）唯一可行链路是：activate Simulator 前台 →
+    CGEvent 合成左键点击（后端自带 bin/tap）→ 帧泵 1.5s 内拍出新帧。
+    鼠标事件按焦点路由：Simulator 不在前台时事件直接丢弃（EventDispatch
+    日志 0 条送达），所以必须短暂激活——注入完不抢回焦点，用户下次点
+    镜像外的窗口自然接管。
+
+    几何换算：System Events 读 Simulator 窗口的屏幕区域（AXGroup），
+    (x, y) 相对坐标 × 区域大小 + 区域原点 = 屏幕绝对坐标。"""
+    import workspace_project
+
+    key = str(workdir)
+    with _process_lock:
+        entry = _processes.get(key)
+    if not entry or entry.get("mode") != "mirror":
+        raise ValueError("移动预览未在镜像模式运行——先启动镜像预览再交互")
+    device_id = entry.get("device_id") or ""
+    if not re.fullmatch(r"[0-9A-Fa-f-]{36}", device_id):
+        raise ValueError("交互暂只支持 iOS 模拟器镜像")
+
+    bounds = _simulator_screen_bounds()
+    if bounds is None:
+        raise ValueError("无法定位 Simulator 窗口屏幕区域——请确保 Simulator.app 已打开")
+    sx, sy, sw, sh = bounds
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        raise ValueError("点击坐标越界（应为 0..1 相对坐标）")
+    abs_x, abs_y = sx + sw * x, sy + sh * y
+
+    tap_bin = Path(__file__).parent / "bin" / "tap"
+    if not tap_bin.is_file():
+        raise ValueError("交互注入工具缺失（trans-once/bin/tap）——请重新构建部署")
+    # 前台化 + 注入（activate 是必要的：CGEvent 按焦点路由）。
+    subprocess.run(
+        ["osascript", "-e", 'tell application "Simulator" to activate'],  # noqa: S603 — 固定脚本
+        capture_output=True, timeout=5, check=False,
+    )
+    time.sleep(0.35)
+    proc = subprocess.run(
+        [str(tap_bin), str(abs_x), str(abs_y)],  # noqa: S603 — argv 白名单（自家二进制）
+        capture_output=True, timeout=5, check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"点击注入失败（exit {proc.returncode}）")
+    return {"ok": True, "x": round(abs_x, 1), "y": round(abs_y, 1)}
+
+
+def _simulator_screen_bounds() -> tuple[int, int, int, int] | None:
+    """Simulator 窗口的模拟器屏幕区域（屏幕坐标）：System Events AXGroup。
+
+    布局实测（Xcode 15.2）：window 1 的第 5 个 UI 元素是 AXGroup（即
+    模拟器屏幕，不含工具栏/标题栏）。失败返回 None（窗口未开/辅助权限）。"""
+    script = (
+        'tell application "System Events"\n'
+        '  tell process "Simulator"\n'
+        '    tell window 1\n'
+        "      get {position, size} of UI element 5\n"
+        "    end tell\n"
+        "  end tell\n"
+        "end tell"
+    )
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],  # noqa: S603 — 固定脚本
+            capture_output=True, timeout=5, check=False, text=True,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    # 输出形如 "565, 113, 309, 670"
+    try:
+        parts = [int(v.strip()) for v in (proc.stdout or "").split(",")]
+        if len(parts) != 4:
+            return None
+        return parts[0], parts[1], parts[2], parts[3]
+    except ValueError:
+        return None
+
+
 # --- 内部工具 ------------------------------------------------------------
 
 

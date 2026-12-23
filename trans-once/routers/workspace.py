@@ -690,6 +690,29 @@ def mobile_frame(
     return Response(content=frame, media_type="image/png")
 
 
+@router.post("/workspace/mobile/tap")
+def mobile_tap(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    """镜像预览交互：把相对坐标 (0..1) 点击到模拟器屏幕（v1 只支持 iOS 模拟器）。
+
+    后端换算屏幕坐标并合成 CGEvent（需 Simulator 短暂前台），帧泵随后
+    捕捉画面变化（1.5s 内）推给前端长轮询。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    try:
+        x = float(body.get("x"))
+        y = float(body.get("y"))
+    except (TypeError, ValueError):
+        raise _bad_request("点击坐标不合法（x/y 应为 0..1 相对坐标）")
+    try:
+        result = workspace_mobile.tap(base, x, y)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.mobile_preview_tapped", {
+        "workdir": str(base), "x": x, "y": y,
+    })
+    return result
+
+
 @router.get("/workspace/mobile/frame-wait")
 async def mobile_frame_wait(
     tenant_id: str,
