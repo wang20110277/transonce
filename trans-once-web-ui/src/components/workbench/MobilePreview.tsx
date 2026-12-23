@@ -40,7 +40,7 @@ export function MobilePreview({
   const [shell, setShell] = useState<"ios" | "android">("android");
   const [showLog, setShowLog] = useState(false);
   const statusRef = useRef<MobilePreviewStatus | null>(null);
-  const frameSeq = useRef(0);
+  const pendingRevokeRef = useRef<string | null>(null);
   statusRef.current = status;
 
   // root 变化（切对话/工作目录）时复位运行状态。
@@ -112,9 +112,10 @@ export function MobilePreview({
           const url = await api.workspace.mobileFrame(tid, root);
           if (!alive) { if (url) URL.revokeObjectURL(url); return; }
           if (url) {
-            if (objectUrl) URL.revokeObjectURL(objectUrl);
+            // 旧帧延迟回收：换 src 时浏览器在新帧解码完成前仍显示旧图，
+            // 立刻 revoke 旧 blob 会出现黑屏闪烁——等新帧 onLoad 再回收。
+            if (objectUrl) pendingRevokeRef.current = objectUrl;
             objectUrl = url;
-            frameSeq.current += 1;
             setFrameUrl(url);
           }
         } catch {
@@ -127,6 +128,8 @@ export function MobilePreview({
     return () => {
       alive = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
+      const pending = pendingRevokeRef.current;
+      if (pending) URL.revokeObjectURL(pending);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tid, root, status?.status, status?.mode, hidden]);
@@ -273,10 +276,12 @@ export function MobilePreview({
 
       {showLog && running && <MobileLog tid={tid} root={root ?? ""} />}
 
-      {/* 渲染区 */}
-      <div className="flex-1 min-h-0 overflow-auto bg-zinc-100 dark:bg-zinc-900 flex items-center justify-center">
+      {/* 渲染区：auto 流布局——不用 items-center + justify-center 包裹溢出内容
+          （flex 居中会把手机壳顶部溢出顶进不可滚动区，"头部被压"就是它）；
+          改用 padding + margin auto 居中，溢出方向可正常滚动。 */}
+      <div className="flex-1 min-h-0 overflow-auto bg-zinc-100 dark:bg-zinc-900">
         {!root ? (
-          <div className="flex flex-col items-center gap-2 text-muted-foreground">
+          <div className="min-h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
             <Smartphone className="w-10 h-10 text-muted-foreground/40" />
             <p className="text-sm">选择本机工作目录后可运行移动预览</p>
             <p className="text-xs text-muted-foreground/70">对话区左上角「选目录」→ 指向 Flutter 项目根（含 pubspec.yaml）</p>
@@ -292,13 +297,26 @@ export function MobilePreview({
             />
           </div>
         ) : running && status?.mode === "mirror" ? (
-          /* L1 镜像：手机壳容器包帧图。 */
+          /* L1 镜像：手机壳容器包帧图（margin auto 居中，溢出可滚动）。 */
           <div
-            className={`my-6 relative bg-zinc-900 border-[10px] ${shell === "ios" ? "rounded-[2.2rem]" : "rounded-[1.4rem]"} border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0`}
-            style={{ width: shellSpec.w, height: shellSpec.h, maxWidth: "100%" }}
+            className={`my-6 mx-auto relative bg-zinc-900 border-[10px] ${shell === "ios" ? "rounded-[2.2rem]" : "rounded-[1.4rem]"} border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0`}
+            style={{ width: shellSpec.w, height: shellSpec.h, maxWidth: "calc(100% - 16px)" }}
           >
             {frameUrl ? (
-              <img key={frameSeq.current} src={frameUrl} alt="设备屏幕镜像" className="w-full h-full object-cover" />
+              /* 不换 key：img 原地换 src，浏览器解码新帧前持续显示旧帧——
+                 换 key 会整元素重建（解码间隙黑屏）造成周期性闪烁。 */
+              <img
+                src={frameUrl}
+                alt="设备屏幕镜像"
+                className="w-full h-full object-cover"
+                onLoad={() => {
+                  const pending = pendingRevokeRef.current;
+                  if (pending) {
+                    pendingRevokeRef.current = null;
+                    URL.revokeObjectURL(pending);
+                  }
+                }}
+              />
             ) : (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-zinc-400">
                 <Eye className="w-8 h-8 text-zinc-600" />
@@ -310,7 +328,7 @@ export function MobilePreview({
             )}
           </div>
         ) : (
-          <div className="flex flex-col items-center gap-2 text-muted-foreground">
+          <div className="min-h-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
             <Smartphone className="w-10 h-10 text-muted-foreground/40" />
             <p className="text-sm">点「运行」在设备或 Web 壳上预览 Flutter 应用</p>
             <p className="text-xs text-muted-foreground/70">
