@@ -18,6 +18,19 @@ const PHONE_SHELLS = {
   android: { w: 412, h: 915, label: "Pixel" },
 } as const;
 
+/** deviceId 是否 Android 形态（emulator-* / 数字序列号）。
+ *  必须与后端 workspace_mobile.stream_start/tap 的判定严格对齐
+ *  （emulator- 前缀，或去连字符后纯数字）。iOS 模拟器 UDID 是 36 位
+ *  UUID，首字符为数字的概率约 6 成——旧的 /^(emulator-|\d)/ 会让这类
+ *  UDID 误判成 Android：挂上 VideoMirror → stream/start 400 报
+ *  「iOS 模拟器请用帧镜像模式」，同时 PNG 帧泵被跳过 → 预览黑屏。 */
+const isAndroidDeviceId = (id: string | null | undefined): boolean => {
+  if (!id) return false;
+  if (id.startsWith("emulator-")) return true;
+  // 纯数字 + 连字符（序列号形态）；UUID 含 a-f 字母自然落空
+  return /^[0-9-]+$/.test(id) && /\d/.test(id);
+};
+
 export function MobilePreview({
   tid,
   root,
@@ -137,8 +150,8 @@ export function MobilePreview({
     }
     // 视频流镜像启用时跳过 PNG 帧泵（Android + WebCodecs 可用）：两套镜像
     // 并行纯属浪费，且帧到达触发渲染又加剧 SSE 重挂。
-    const isAndroidMirror = status.mode === "mirror" && !!status.deviceId
-      && /^(emulator-|\d)/.test(status.deviceId) && "VideoDecoder" in window;
+    const isAndroidMirror = status.mode === "mirror"
+      && isAndroidDeviceId(status.deviceId) && "VideoDecoder" in window;
     if (isAndroidMirror) return;
     // 镜像模式：长轮询等帧 → 拉帧渲染（帧泵在后端，前端只是消费者）。
     let alive = true;
@@ -211,7 +224,7 @@ export function MobilePreview({
   );
   // 视频流镜像（Android L1+）：H264 流 + WebCodecs 解码，点击后 1.6–4s 出画面
   // （PNG 帧泵是 8–10s）。仅 Chromium 系（VideoDecoder 可用）且 Android 设备。
-  const isAndroidDevice = !!status?.deviceId && /^(emulator-|\d)/.test(status.deviceId);
+  const isAndroidDevice = isAndroidDeviceId(status?.deviceId);
   const videoMirrorCapable = typeof window !== "undefined" && "VideoDecoder" in window;
   const useVideoStream = running && status?.mode === "mirror" && isAndroidDevice && videoMirrorCapable;
 
