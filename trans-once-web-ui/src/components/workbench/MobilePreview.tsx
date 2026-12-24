@@ -549,26 +549,24 @@ function VideoMirror({
           },
         };
 
+        // 帧组装状态（跨 chunk 持续——参数集与 IDR 常分属不同 SSE 块，
+        // 声明在循环内每个 chunk 都重置，key chunk 永远拼不齐 → 永不出帧）。
+        const pendingKey: Uint8Array[] = [];  // IDR 前的参数集累积
+        const flushKey = () => {
+          if (pendingKey.length === 0 || !decoder) return;
+          const total = pendingKey.reduce((n, a) => n + a.length, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const a of pendingKey) { merged.set(a, off); off += a.length; }
+          decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: performance.now(), data: merged }));
+          pendingKey.length = 0;
+        };
+
         for await (const chunk of api.workspace.mobileStreamChunks(tid, root)) {
           if (!alive) return;
           pushBytes(chunk);
           const { nals } = takeNals();
           if (nals.length === 0) continue;
-
-          // 帧组装：一个访问单元 = SPS + PPS + IDR（key）或单 P 帧（delta）。
-          // SPS/PPS 是参数集不是可解码帧——不能单独作 EncodedVideoChunk（会
-          // 报解码错误），正确形态是拼进 IDR chunk（annexb in-band 参数集，
-          // 解码器自己解析）。
-          const pendingKey: Uint8Array[] = [];  // IDR 前的参数集累积
-          const flushKey = () => {
-            if (pendingKey.length === 0 || !decoder) return;
-            const total = pendingKey.reduce((n, a) => n + a.length, 0);
-            const merged = new Uint8Array(total);
-            let off = 0;
-            for (const a of pendingKey) { merged.set(a, off); off += a.length; }
-            decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: performance.now(), data: merged }));
-            pendingKey.length = 0;
-          };
 
           for (const nal of nals) {
             const type = (nal[4] ?? 0) & 0x1f; // nal[4]：起始码后第 1 字节
@@ -593,8 +591,9 @@ function VideoMirror({
                 pendingKey.push(nal);
                 flushKey();
               }
-            } else if (type === 1 && decoder && pendingKey.length === 0) {
-              // P 帧：直接 delta
+            } else if (type === 1 && decoder) {
+              // P 帧：直接 delta（段接续时参数集后可能直接来 P——decoder
+              // 已 configure 就能解；pendingKey 若还有参数集是下一段的，留着）
               decoder.decode(new EncodedVideoChunk({ type: "delta", timestamp: performance.now(), data: nal }));
             }
           }
