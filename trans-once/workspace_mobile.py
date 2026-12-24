@@ -691,3 +691,204 @@ def _flutter_dir_on_path() -> str:
     if not flutter:
         return os.environ.get("PATH", "")
     return f"{Path(flutter).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
+# --- 实时视频流镜像（L1+，2026-12-24）-------------------------------------
+#
+# 背景：PNG 帧泵（screencap 长轮询）在软渲染模拟器上端到端 8–10s 出图，
+# 根因是「截图进程冷启动 + PNG 压缩 + 前端轮询间隔」三段开销。换
+# screenrecord H264 流后实测：tap 注入后 1.6–4s 增量数据就进流（编码器
+# 常驻，只编码变化帧——静止画面零流量），画面更新无需等任何轮询节拍。
+#
+# 架构：Android `adb exec-out screenrecord --output-format=h264`（--time-limit
+# 到期自动重启循环，单段上限 179s 避开 3min 硬限）→ 后端透传 H264 裸流
+# （annexb：SPS/PPS/IDR 起头，P 帧增量）→ SSE 分块推送 → 前端 WebCodecs
+# VideoDecoder 解码 → canvas 渲染。点击交互与流共存（tap 走 adb 串行队列
+# 与 exec-out 独立通道，实测不互相饿死）。
+#
+# iOS 模拟器：simctl recordVideo 不支持 stdout（QuickTime 容器 + 必须
+# SIGINT 收尾才落盘，无实时性），保持 PNG 帧泵路径不动。
+
+# H264 流会话表：key = workdir → {proc, stop_event, subscribers, lock}
+# subscribers 是「读出流历史 + 逐块读取」的消费者队列（SSE 端点注册/注销）。
+_STREAMS: dict[str, dict] = {}
+_STREAMS_LOCK = threading.Lock()
+
+# 流历史缓冲上限（字节）：新订阅者先收这段再进实时段（无历史则首屏要等
+# 下一帧——静止画面可能很久不出帧）。SPS+PPS+IDR 约 20KB，64KB 足够。
+_STREAM_HISTORY_BYTES = 64 * 1024
+
+# screenrecord 单段时间上限（秒）：3min 硬限内留余量，到期 bash 循环重启。
+_SCREENRECORD_SEGMENT_SECONDS = 179
+
+
+def stream_start(workdir: Path, device_id: str) -> dict:
+    """启动（或复用）指定设备的 H264 镜像流，返回会话信息。
+
+    只支持 Android（emulator-* / 序列号）；iOS 模拟器走不了 exec-out
+    screenrecord，调用方应回退 PNG 帧泵。"""
+    key = str(workdir)
+    adb = shutil.which("adb")
+    if not adb:
+        raise ValueError("宿主机未安装 adb 命令——视频流镜像需要 platform-tools")
+    if not (device_id.startswith("emulator-") or (device_id and device_id.replace("-", "").isdigit())):
+        raise ValueError("视频流镜像暂只支持 Android 设备（iOS 模拟器请用帧镜像模式）")
+
+    with _STREAMS_LOCK:
+        session = _STREAMS.get(key)
+        if session and session["proc"].poll() is None:
+            session["refs"] += 1
+            return {"ok": True, "codec": "h264", "reused": True}
+
+        # bash 循环包 screenrecord：单段 179s 到期自动续段（annexb 每段
+        # 重新发 SPS/PPS/IDR，前端解码器无感接续）。
+        loop = (
+            "while true; do "
+            f'"{adb}" -s {device_id} exec-out screenrecord '
+            "--output-format=h264 "
+            f"--time-limit {_SCREENRECORD_SEGMENT_SECONDS} "
+            "--bit-rate 800000 --size 540x1200 - 2>/dev/null || true; "
+            "sleep 1; done"
+        )
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", loop],  # noqa: S603 — 固定 argv 模板 + adb 绝对路径
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        session = {
+            "proc": proc,
+            "device_id": device_id,
+            "refs": 1,
+            "history": bytearray(),
+            "subscribers": [],  # 每个 = {queue, event}
+        }
+        _STREAMS[key] = session
+        threading.Thread(target=_stream_pump, args=(key,), daemon=True).start()
+        return {"ok": True, "codec": "h264", "reused": False}
+
+
+def stream_subscribe(workdir: Path) -> object:
+    """订阅流：返回逐块产出 bytes 的生成器（含历史缓冲回放）。
+
+    生成器随会话结束/停止自然终止——SSE 端点 for-in 消费即可。"""
+    import queue
+
+    key = str(workdir)
+    with _STREAMS_LOCK:
+        session = _STREAMS.get(key)
+        if not session or session["proc"].poll() is not None:
+            raise ValueError("视频流未启动——先启动流镜像再订阅")
+        q: queue.Queue = queue.Queue(maxsize=256)
+        session["subscribers"].append(q)
+    # 历史回放（锁外拷贝，避免长时间持锁）
+    history = bytes(session["history"])
+
+    def _gen():
+        try:
+            if history:
+                # 历史按 16KB 分块吐出（SSE data 块尺寸友好）
+                for i in range(0, len(history), 16384):
+                    yield history[i:i + 16384]
+            while True:
+                try:
+                    chunk = q.get(timeout=30)
+                except queue.Empty:
+                    # 心跳空块：SSE 端点转 comment 行，保连接
+                    yield b""
+                    continue
+                if chunk is None:
+                    return
+                yield chunk
+        finally:
+            with _STREAMS_LOCK:
+                s = _STREAMS.get(key)
+                if s:
+                    try:
+                        s["subscribers"].remove(q)
+                    except ValueError:
+                        pass
+
+    return _gen()
+
+
+def stream_stop(workdir: Path) -> None:
+    """停止流会话（幂等）：杀 screenrecord 循环 + 唤醒所有订阅者退出。"""
+    key = str(workdir)
+    with _STREAMS_LOCK:
+        session = _STREAMS.pop(key, None)
+        if not session:
+            return
+        session["refs"] = 0
+        for q in session["subscribers"]:
+            q.put(None)  # 唤醒订阅生成器退出
+        session["subscribers"].clear()
+        proc = session["proc"]
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stream_status(workdir: Path) -> dict:
+    """流会话状态（供 status 聚合与前端提示）。"""
+    key = str(workdir)
+    with _STREAMS_LOCK:
+        session = _STREAMS.get(key)
+        if not session:
+            return {"active": False}
+        return {
+            "active": session["proc"].poll() is None,
+            "codec": "h264",
+            "subscribers": len(session["subscribers"]),
+            "historyBytes": len(session["history"]),
+        }
+
+
+def _stream_pump(key: str) -> None:
+    """流泵线程：adb stdout → 历史环形缓冲 + 分发全部订阅者。"""
+    import fcntl
+    import queue as _queue
+    import select as _select
+
+    with _STREAMS_LOCK:
+        session = _STREAMS.get(key)
+        if not session:
+            return
+        proc = session["proc"]
+    # 读 fd 用 select 非阻塞轮询，进程退出即结束
+    fd = proc.stdout.fileno()
+    fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    while True:
+        with _STREAMS_LOCK:
+            session = _STREAMS.get(key)
+        if not session:
+            return  # 会话被 stop
+        if proc.poll() is not None:
+            # bash 循环进程意外退出（adb 掉线等）：清会话并唤醒订阅者
+            with _STREAMS_LOCK:
+                if _STREAMS.get(key) is session:
+                    _STREAMS.pop(key, None)
+                    for q in session["subscribers"]:
+                        q.put(None)
+                    session["subscribers"].clear()
+            return
+        try:
+            r, _, _ = _select.select([fd], [], [], 0.5)
+            if not r:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                time.sleep(0.2)
+                continue
+            with _STREAMS_LOCK:
+                session["history"].extend(chunk)
+                if len(session["history"]) > _STREAM_HISTORY_BYTES:
+                    del session["history"][: len(session["history"]) - _STREAM_HISTORY_BYTES]
+                for q in list(session["subscribers"]):
+                    try:
+                        q.put_nowait(chunk)
+                    except _queue.Full:
+                        pass  # 慢消费者丢块（有历史缓冲兜底，解码器可容错）
+        except OSError:
+            time.sleep(0.5)

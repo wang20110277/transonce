@@ -410,6 +410,47 @@ export const api = {
       if (!res.ok) return null;
       return URL.createObjectURL(await res.blob());
     },
+    /** 启动 Android 设备 H264 实时流（screenrecord 透传）。 */
+    mobileStreamStart: (tid: string, root: string, deviceId: string) =>
+      post<{ ok: boolean; codec: string; reused: boolean }>(`${T(tid)}/workspace/mobile/stream/start`, { root, deviceId }),
+    /** H264 流 SSE 订阅：返回带 Authorization 的 EventSource（SSE 原生不支持
+     *  头部认证——后端 query 传 token 不可行（改动大），此处用 fetch 流式读
+     *  + 手工解析 SSE 事件。返回值是异步生成器，逐块产出 Uint8Array。 */
+    mobileStreamChunks: async function* (tid: string, root: string): AsyncGenerator<Uint8Array> {
+      const token = getToken();
+      const url = `${BASE}/tenants/${tid}/workspace/mobile/stream?root=${encodeURIComponent(root)}`;
+      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok || !res.body) throw new Error("流订阅失败");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        buf += decoder.decode(value, { stream: true });
+        // SSE 事件以空行分隔；data: 行 base64 解码
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const event = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = event.split("\n").find((l) => l.startsWith("data: "));
+          if (!dataLine) continue; // comment 心跳行跳过
+          const b64 = dataLine.slice(6);
+          if (b64.length === 0) continue;
+          const bin = atob(b64);
+          const out = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+          yield out;
+        }
+      }
+    },
+    /** 视频流会话状态。 */
+    mobileStreamStatus: (tid: string, root: string) =>
+      get<{ active: boolean; codec?: string; subscribers?: number; historyBytes?: number }>(
+        `${T(tid)}/workspace/mobile/stream/status?root=${encodeURIComponent(root)}`),
+    /** 停止视频流会话。 */
+    mobileStreamStop: (tid: string, root: string) =>
+      post<{ ok: boolean }>(`${T(tid)}/workspace/mobile/stream/stop`, { root }),
     // 终端（PTY 会话 + 帧式长轮询；帧语义参考 sidebar 宿主终端服务）。
     terminalList: (tid: string) =>
       get<{ items: TerminalSessionInfo[]; maxSessions: number }>(`${T(tid)}/workspace/terminals`),

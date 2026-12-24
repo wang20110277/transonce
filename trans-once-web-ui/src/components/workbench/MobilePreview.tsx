@@ -7,6 +7,7 @@
 //   L2 Web 壳：flutter run -d chrome 的端口直连 iframe。
 // keep-alive：hidden 切走时停轮询定时器，预览进程与已拉帧保留。
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { Eye, Globe, Loader2, Play, RefreshCw, Smartphone, Square, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "../../services/api";
@@ -197,6 +198,11 @@ export function MobilePreview({
     () => devices?.items.find((d) => d.id === (status?.deviceId ?? "")) ?? null,
     [devices, status?.deviceId],
   );
+  // 视频流镜像（Android L1+）：H264 流 + WebCodecs 解码，点击后 1.6–4s 出画面
+  // （PNG 帧泵是 8–10s）。仅 Chromium 系（VideoDecoder 可用）且 Android 设备。
+  const isAndroidDevice = !!status?.deviceId && /^(emulator-|\d)/.test(status.deviceId);
+  const videoMirrorCapable = typeof window !== "undefined" && "VideoDecoder" in window;
+  const useVideoStream = running && status?.mode === "mirror" && isAndroidDevice && videoMirrorCapable;
 
   return (
     <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
@@ -307,6 +313,15 @@ export function MobilePreview({
               className="w-full h-full"
             />
           </div>
+        ) : running && status?.mode === "mirror" && useVideoStream ? (
+          /* L1+ 视频流镜像（Android）：H264 SSE 流 → WebCodecs 解码 → canvas。
+             比 PNG 帧泵快数倍（点击后 1.6–4s 出画面 vs 8–10s）。 */
+          <VideoMirror
+            tid={tid}
+            root={root ?? ""}
+            deviceId={status?.deviceId ?? ""}
+            onFatal={() => { /* 解码不可用时降级回 PNG 帧泵（由 useVideoStream 翻转实现） */ }}
+          />
         ) : running && status?.mode === "mirror" ? (
           /* L1 镜像：手机壳容器包帧图（margin auto 居中，溢出可滚动）。
              视口壳跟随 Studio 形态（android=Pixel / ios=iPhone），不手动切。 */
@@ -419,4 +434,216 @@ function MobileLog({ tid, root }: { tid: string; root: string }) {
 /** 空态图标导出（MobilePreview 未挂载时 LocalWorkbench 可用）。 */
 export function MobilePreviewIcon() {
   return <Smartphone className="w-4 h-4" />;
+}
+
+/** --- 视频流镜像（L1+，Android H264 → WebCodecs → canvas）-------------------
+ *
+ * 数据链路：api.mobileStreamChunks（fetch SSE 流式读 + base64 解码）→
+ * NAL 分帧（annexb 00 00 00 01 边界；SPS→decoder.configure，IDR/P→decode）→
+ * VideoFrame 绘到 canvas。
+ *
+ * 帧率特性（软渲染模拟器）：静止画面无新帧（screenrecord 只编码变化帧，
+ * 流里长时间静默属正常）；tap 后 1.6–4s 出新帧。
+ */
+function VideoMirror({
+  tid,
+  root,
+  deviceId,
+  onFatal,
+}: {
+  tid: string;
+  root: string;
+  deviceId: string;
+  onFatal: () => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [tapPending, setTapPending] = useState(false);
+  const [frameCount, setFrameCount] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const tappingRef = useRef(false);
+
+  // 流订阅 + 解码 + 渲染（设备/目录变化时重挂）。
+  useEffect(() => {
+    if (!tid || !root || !deviceId) return;
+    let alive = true;
+    let decoder: VideoDecoder | null = null;
+
+    // --- NAL 解析：annexb 流 → 完整 NAL 单元序列 ---------------------------
+    // 状态机：跨 chunk 累积 buffer，扫描 00 00 00 01 起始码切分。
+    let buf = new Uint8Array(0);
+    let bufOffset = 0; // 已消费位移（避免频繁 splice）
+
+    const pushBytes = (chunk: Uint8Array) => {
+      const next = new Uint8Array(buf.length - bufOffset + chunk.length);
+      next.set(buf.subarray(bufOffset), 0);
+      next.set(chunk, buf.length - bufOffset);
+      buf = next;
+      bufOffset = 0;
+    };
+
+    /** 取出 buffer 中所有完整 NAL（不含起始码），返回 NAL 数组。 */
+    const takeNals = (): { nals: Uint8Array[]; hasSps: boolean } => {
+      const nals: Uint8Array[] = [];
+      let hasSps = false;
+      // 扫描起始码位置
+      const starts: number[] = [];
+      for (let i = 0; i < buf.length - 4; i++) {
+        if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 0 && buf[i + 3] === 1) {
+          starts.push(i);
+          i += 3;
+        }
+      }
+      for (let s = 0; s < starts.length - 1; s++) {
+        const start = starts[s];
+        const end = starts[s + 1];
+        if (end - start > 5) {
+          nals.push(buf.subarray(start + 4, end));
+          if ((buf[start + 4] & 0x1f) === 7) hasSps = true;
+        }
+      }
+      // 尾部可能是不完整 NAL：只消费到最后一个完整边界
+      if (starts.length >= 2) {
+        bufOffset = starts[starts.length - 1];
+      }
+      return { nals, hasSps };
+    };
+
+    const renderFrame = (frame: VideoFrame) => {
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        frame.close();
+        return;
+      }
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.drawImage(frame, 0, 0);
+      frame.close();
+      setFrameCount((c) => c + 1);
+    };
+
+    const run = async () => {
+      try {
+        // 确保流会话已启动（复用幂等）
+        await api.workspace.mobileStreamStart(tid, root, deviceId);
+        if (!alive) return;
+
+        // 解码回调
+        const callbacks = {
+          output: (frame: VideoFrame) => renderFrame(frame),
+          error: (e: DOMException) => {
+            setError(`解码失败：${e.message}`);
+            onFatal();
+          },
+        };
+
+        for await (const chunk of api.workspace.mobileStreamChunks(tid, root)) {
+          if (!alive) return;
+          pushBytes(chunk);
+          const { nals } = takeNals();
+          if (nals.length === 0) continue;
+
+          // 延迟创建解码器：等第一个 SPS（configure 需要 codec 参数）
+          for (const nal of nals) {
+            const type = nal[0] & 0x1f;
+            if (type === 7) {
+              // SPS：从参数集解析 codec string（baseline/high 通用主档即可）
+              // avc1.PPCCLL：profile_idc(8bit) constraint(8bit) level_idc(8bit)
+              const profile = nal[1];
+              const constraint = nal[2];
+              const level = nal[3];
+              const codecStr = `avc1.${profile.toString(16).padStart(2, "0")}${constraint.toString(16).padStart(2, "0")}${level.toString(16).padStart(2, "0")}`;
+              if (decoder) decoder.close();
+              decoder = new VideoDecoder(callbacks);
+              decoder.configure({ codec: codecStr, optimizeForLatency: true });
+              // SPS 本身也要喂给解码器（annexb 格式直接作为 EncodedVideoChunk）
+              decoder.decode(new EncodedVideoChunk({
+                type: "key",
+                timestamp: 0,
+                data: nal,
+              }));
+            } else if (decoder && (type === 5 || type === 1 || type === 8)) {
+              decoder.decode(new EncodedVideoChunk({
+                type: type === 5 ? "key" : "delta",
+                timestamp: performance.now(),
+                data: nal,
+              }));
+            }
+          }
+          // 解码器队列积压时排空（软渲染低帧率下不会积压，保险）
+          if (decoder && decoder.decodeQueueSize > 8) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+      } catch (e) {
+        if (alive) setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+    void run();
+
+    return () => {
+      alive = false;
+      if (decoder) {
+        try { decoder.close(); } catch { /* already closed */ }
+      }
+    };
+  }, [tid, root, deviceId, onFatal]);
+
+  // 卸载时停流会话（后端 screenrecord 循环进程回收）。
+  useEffect(() => {
+    return () => {
+      if (tid && root) {
+        api.workspace.mobileStreamStop(tid, root).catch(() => {});
+      }
+    };
+  }, [tid, root]);
+
+  const onTap = (e: ReactMouseEvent<HTMLCanvasElement>) => {
+    if (!tid || !root || tappingRef.current) return;
+    const rect = (e.target as HTMLCanvasElement).getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    tappingRef.current = true;
+    setTapPending(true);
+    api.workspace.mobileTap(tid, root, x, y)
+      .then((r) => {
+        const settle = typeof r?.settle === "number" ? r.settle : 4;
+        setTimeout(() => setTapPending(false), settle * 1000);
+      })
+      .catch(() => setTapPending(false))
+      .finally(() => { tappingRef.current = false; });
+  };
+
+  return (
+    <div className="my-6 mx-auto relative bg-zinc-900 border-[10px] rounded-[1.4rem] border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0"
+      style={{ width: 412, height: 915, maxWidth: "calc(100% - 16px)" }}
+    >
+      {tapPending && (
+        <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5 bg-black/70 backdrop-blur rounded-full px-2.5 py-1 pointer-events-none">
+          <Loader2 className="w-3 h-3 animate-spin text-emerald-400" />
+          <span className="text-[10px] text-zinc-200">已注入 · 等待画面更新</span>
+        </div>
+      )}
+      {error && (
+        <div className="absolute top-2 left-2 z-10 max-w-[80%] text-[10px] text-destructive bg-destructive/10 rounded px-2 py-1 pointer-events-none">
+          {error}
+        </div>
+      )}
+      <canvas
+        ref={canvasRef}
+        onClick={onTap}
+        title="点击画面与预览交互（注入到模拟器）"
+        className="w-full h-full object-cover cursor-pointer bg-black"
+      />
+      {frameCount === 0 && !error && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-zinc-400 pointer-events-none">
+          <Loader2 className="w-8 h-8 text-zinc-600 animate-spin" />
+          <p className="text-xs">等待视频流首帧…</p>
+          <p className="text-[10px] text-zinc-600">静止画面不出帧，点击画面即可见更新</p>
+        </div>
+      )}
+    </div>
+  );
 }

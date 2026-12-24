@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import quote as _urlquote
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 import serializers
 import storage
@@ -736,6 +736,110 @@ async def mobile_frame_wait(
             return {"frameUrl": f"/api/tenants/{tenant_id}/workspace/mobile/frame?root={_q(root)}&t={_time.time()}"}
         await asyncio.sleep(0.5)
     return {"timeout": True}
+
+
+# --- 视频流镜像（L1+：H264 透传，前端 WebCodecs 解码） ----------------------
+
+
+@router.post("/workspace/mobile/stream/start")
+def mobile_stream_start(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """启动 Android 设备的 H264 实时镜像流（screenrecord 循环透传）。
+
+    返回 {ok, codec, reused}；iOS 设备不支持（simctl 无实时流出口）报 400。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    device_id = (body.get("deviceId") or "").strip()
+    if not device_id:
+        raise _bad_request("缺少 deviceId——视频流镜像需要指定 Android 设备")
+    try:
+        result = workspace_mobile.stream_start(base, device_id)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.mobile_stream_started", {
+        "workdir": str(base), "deviceId": device_id,
+    })
+    return result
+
+
+@router.get("/workspace/mobile/stream")
+async def mobile_stream(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """H264 流订阅（SSE）：data 块为 base64 编码的流分块。
+
+    首批 data 为历史缓冲回放（SPS/PPS/IDR——解码器配置 + 首画面），
+    之后逐块实时推送；30s 无数据发 comment 心跳行保活。"""
+    import base64
+
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    try:
+        gen = workspace_mobile.stream_subscribe(base)
+    except ValueError as exc:
+        raise _bad_request(exc)
+
+    async def _event_stream():
+        loop = asyncio.get_event_loop()
+        # 生成器是同步阻塞的（queue.get timeout 30s）：放线程池拉，避免卡事件循环
+        import functools
+
+        def _next_chunk(it):
+            try:
+                return next(it), False
+            except StopIteration:
+                return None, True
+
+        it = iter(gen)
+        try:
+            while True:
+                chunk, done = await loop.run_in_executor(None, functools.partial(_next_chunk, it))
+                if done:
+                    break
+                if not chunk:
+                    yield b": keep-alive\n\n"  # 心跳 comment 行
+                    continue
+                payload = base64.b64encode(chunk).decode("ascii")
+                yield f"data: {payload}\n\n".encode("ascii")
+        finally:
+            await loop.run_in_executor(None, lambda: it.close() if hasattr(it, "close") else None)
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/workspace/mobile/stream/status")
+def mobile_stream_status(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """流会话状态（active / 订阅数 / 历史缓冲大小）。"""
+    load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, user, root)
+    return workspace_mobile.stream_status(base)
+
+
+@router.post("/workspace/mobile/stream/stop")
+def mobile_stream_stop(
+    tenant_id: str,
+    body: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """停止视频流会话（幂等）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_local_root(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    workspace_mobile.stream_stop(base)
+    log_activity(ctx, "workspace.mobile_stream_stopped", {"workdir": str(base)})
+    return {"ok": True}
 
 
 # --- 终端（本地工作台「终端」页签——PTY 会话 + 帧式长轮询） --------------------
