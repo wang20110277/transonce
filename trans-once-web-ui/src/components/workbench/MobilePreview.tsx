@@ -41,6 +41,9 @@ export function MobilePreview({
   const [error, setError] = useState<string | null>(null);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [showLog, setShowLog] = useState(false);
+  // 点击后等 UI 反应的提示（软渲染模拟器 tap 生效但画面更新慢达数秒——
+  // 没这个提示用户以为点击没反应）。
+  const [tapPending, setTapPending] = useState(false);
   const statusRef = useRef<MobilePreviewStatus | null>(null);
   const pendingRevokeRef = useRef<string | null>(null);
   const tappingRef = useRef(false);
@@ -64,6 +67,7 @@ export function MobilePreview({
     setFrameUrl(null);
     setDevices(null);
     setShowLog(false);
+    setTapPending(false);
   }, [tid, root]);
 
   // 设备列表（挂载 + 每 30s 刷新——插拔模拟器可发现）。
@@ -310,6 +314,14 @@ export function MobilePreview({
             className={`my-6 mx-auto relative bg-zinc-900 border-[10px] ${platform === "ios" ? "rounded-[2.2rem]" : "rounded-[1.4rem]"} border-zinc-800 dark:border-zinc-700 shadow-2xl overflow-hidden shrink-0`}
             style={{ width: shellSpec.w, height: shellSpec.h, maxWidth: "calc(100% - 16px)" }}
           >
+            {tapPending && (
+              /* 点击已注入、等画面更新（软渲染模拟器更新慢）：角标提示，
+                 避免用户以为点击没反应而重复猛点。 */
+              <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5 bg-black/70 backdrop-blur rounded-full px-2.5 py-1 pointer-events-none">
+                <Loader2 className="w-3 h-3 animate-spin text-emerald-400" />
+                <span className="text-[10px] text-zinc-200">已注入 · 等待画面更新</span>
+              </div>
+            )}
             {frameUrl ? (
               /* 不换 key：img 原地换 src，浏览器解码新帧前持续显示旧帧——
                  换 key 会整元素重建（解码间隙黑屏）造成周期性闪烁。 */
@@ -326,14 +338,21 @@ export function MobilePreview({
                   }
                 }}
                 onClick={(e) => {
-                  // 交互注入：点击镜像 → 相对坐标 POST tap → 后端换算 + CGEvent。
+                  // 交互注入：点击镜像 → 相对坐标 POST tap → 后端换算注入。
+                  // tap 生效后画面更新可能要几秒（软渲染模拟器）：置位
+                  // tapPending 显示「等待画面更新」提示，settle 秒后自动清除。
                   if (!tid || !root || tappingRef.current) return;
                   const rect = (e.target as HTMLImageElement).getBoundingClientRect();
                   const x = (e.clientX - rect.left) / rect.width;
                   const y = (e.clientY - rect.top) / rect.height;
                   tappingRef.current = true;
+                  setTapPending(true);
                   api.workspace.mobileTap(tid, root, x, y)
-                    .catch(() => {})
+                    .then((r) => {
+                      const settle = typeof r?.settle === "number" ? r.settle : 6;
+                      setTimeout(() => setTapPending(false), settle * 1000);
+                    })
+                    .catch(() => { setTapPending(false); })
                     .finally(() => { tappingRef.current = false; });
                 }}
               />

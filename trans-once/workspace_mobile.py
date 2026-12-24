@@ -65,25 +65,26 @@ _process_lock = threading.Lock()
 _processes: dict[str, dict] = {}
 # key = workdir → flutter pub get 安装任务。
 _installs: dict[str, dict] = {}
-# Android 交互让路标记：tap 全程置位（per device），帧泵看到即跳过本轮拍帧——
-# adb server 对同一设备的命令是串行队列，screencap 长连接会把 input tap 饿到超时。
+# Android 交互让路计数（key = device_id → 在途 tap 数）：帧泵看到 >0 即跳过
+# 本轮拍帧——adb server 对同一设备的命令是串行队列，screencap 长连接会把
+# input tap 饿到超时。计数而非布尔：tap 成功后还挂一段「settle 窗口」（软渲
+# 染模拟器 UI 反应慢），期间同样让路，连续点击自然叠加。
 _PENDING_TAP_LOCK = threading.Lock()
-_PENDING_TAP_DEVICES: set[str] = set()
+_PENDING_TAP_COUNT: dict[str, int] = {}
 # 设备分辨率缓存（key = device_id → (w, h)）：tap 不再每次 wm size 排队。
 _SCREEN_SIZE_CACHE: dict[str, tuple[int, int]] = {}
 
 
 def _mark_pending_tap(device_id: str, on: bool) -> None:
+    """在途 tap 计数 ±1（on=True 置位，False 释放）。"""
     with _PENDING_TAP_LOCK:
-        if on:
-            _PENDING_TAP_DEVICES.add(device_id)
-        else:
-            _PENDING_TAP_DEVICES.discard(device_id)
+        cur = _PENDING_TAP_COUNT.get(device_id, 0)
+        _PENDING_TAP_COUNT[device_id] = max(0, cur + (1 if on else -1))
 
 
 def _tap_pending(device_id: str) -> bool:
     with _PENDING_TAP_LOCK:
-        return device_id in _PENDING_TAP_DEVICES
+        return _PENDING_TAP_COUNT.get(device_id, 0) > 0
 
 
 def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
@@ -322,10 +323,30 @@ def _tap_android(device_id: str, x: float, y: float) -> dict:
             )
             last_rc = proc.returncode
             if proc.returncode == 0:
-                return {"ok": True, "x": abs_x, "y": abs_y}
+                # 成功：pending 计数交给 settle timer 延迟释放（见其 docstring）。
+                _schedule_tap_settle(device_id)
+                return {"ok": True, "x": abs_x, "y": abs_y, "settle": POST_TAP_SETTLE_SECONDS}
         raise ValueError(f"点击注入失败（adb input tap exit {last_rc}）")
-    finally:
+    except Exception:
+        _mark_pending_tap(device_id, False)  # 失败路径：立刻释放（无 settle）
+        raise
+
+
+# 注入后等 UI 反应的静默窗口（秒）：软渲染模拟器（headless + swiftshader
+# + debug JIT）一帧可慢到十几秒（实测 2.5–25s），帧泵若立刻拍帧只能拍到
+# 「点击前」画面，前端看到的就是「点了没反应」。tap 返回后保持 pending
+# 计数一小段时间（后台定时释放，不阻塞 HTTP 响应），让下一帧拍到的是
+# 点击后的新画面。
+POST_TAP_SETTLE_SECONDS = 6.0
+
+
+def _schedule_tap_settle(device_id: str) -> None:
+    """tap 成功后延迟释放 pending 计数：期间帧泵跳过拍帧（等 UI 反应）。"""
+    def _release() -> None:
+        time.sleep(POST_TAP_SETTLE_SECONDS)
         _mark_pending_tap(device_id, False)
+
+    threading.Thread(target=_release, daemon=True).start()
 
 
 def _wm_size(adb: str, device_id: str) -> tuple[int, int]:

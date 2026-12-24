@@ -397,9 +397,10 @@ export const api = {
     mobileFrameWait: (tid: string, root: string, wait = 8) =>
       get<{ frameUrl?: string; timeout?: boolean; stopped?: boolean }>(
         `${T(tid)}/workspace/mobile/frame-wait?root=${encodeURIComponent(root)}&wait=${wait}`),
-    /** 镜像预览交互：相对坐标 (0..1) 点击注入模拟器（v1 仅 iOS 模拟器）。 */
+    /** 镜像预览交互：相对坐标 (0..1) 点击注入设备/模拟器（Android adb input tap；
+     *  iOS CGEvent）。settle = 注入后等 UI 反应的秒数（软渲染模拟器更新慢）。 */
     mobileTap: (tid: string, root: string, x: number, y: number) =>
-      post<{ ok: boolean; x: number; y: number }>(`${T(tid)}/workspace/mobile/tap`, { root, x, y }),
+      post<{ ok: boolean; x: number; y: number; settle?: number }>(`${T(tid)}/workspace/mobile/tap`, { root, x, y }),
     /** 拉帧（带认证）：返回 blob 供 <img> 渲染（URL.createObjectURL）。 */
     mobileFrame: async (tid: string, root: string): Promise<string | null> => {
       const token = getToken();
