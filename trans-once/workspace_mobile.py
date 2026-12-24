@@ -87,6 +87,20 @@ def _tap_pending(device_id: str) -> bool:
         return _PENDING_TAP_COUNT.get(device_id, 0) > 0
 
 
+def _resolve_android_device_id() -> str | None:
+    """找当前在线的 Android 模拟器 adb id（emulator-xxx 形态）。
+
+    AVD 名拉起成功后 adb 才知道分配的端口号——这里扫 adb devices 取
+    第一个在线模拟器。多模拟器同开时取列表首个（预览单会话语义）。"""
+    import workspace_project
+
+    result = workspace_project.list_devices()
+    for item in result.get("items", []):
+        if item.get("platform") == "android" and item.get("type") == "emulator" and item.get("id", "").startswith("emulator-"):
+            return str(item["id"])
+    return None
+
+
 def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
     """启动移动预览（幂等 + 依赖自动闭环）。
 
@@ -112,6 +126,21 @@ def start(workdir: Path, mode: str, device_id: str | None = None) -> dict:
 
         workspace_project._boot_simulator(device_id)
         workspace_project._wait_simulator_ready(device_id)
+    # Android AVD 名形态（设备列表把未启动 AVD 也列出，id = AVD 名）：
+    # flutter run 需要在线的 emulator-xxx，先 headless 拉起 + 等 boot 完成
+    # （冷启动 30-90s），再把翻译后的 adb 设备 id 交给 flutter。拉起失败
+    # 报可读错。emulator-xxx / 序列号形态原样直通（已在线/真机）。
+    if mode == "mirror" and device_id and not (
+        device_id.startswith("emulator-") or device_id.replace("-", "").isdigit()
+    ) and not re.fullmatch(r"[0-9A-Fa-f-]{36}", device_id):
+        import workspace_project
+
+        if not workspace_project._boot_android_emulator(device_id):
+            raise ValueError(
+                f"Android 模拟器 {device_id} 启动超时——重试一次；仍失败请检查 AVD 磁盘/内存占用"
+            )
+        # 拉起后把 AVD 名翻译成 adb 设备 id（emulator-5554 形态）
+        device_id = _resolve_android_device_id() or device_id
     with _process_lock:
         existing = _processes.get(key)
         if existing:

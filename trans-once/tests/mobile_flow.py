@@ -259,6 +259,27 @@ DEV001          offline
         r5 = wm.status(fl_dir)
         check("status after stop is stopped", r5["status"] == "stopped")
 
+    # AVD 名形态（未启动模拟器的按需拉起）：boot 成功后翻译成 adb 设备 id。
+    booted_avd: dict = {}
+
+    def _fake_boot_android(avd):
+        booted_avd["avd"] = avd
+        return True
+
+    def _fake_resolve():
+        return "emulator-5556"
+
+    with patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.subprocess, "run", _fake_run), \
+         patch.object(wm.shutil, "which", lambda name: f"/usr/local/bin/{name}" if name in ("flutter", "adb") else None), \
+         patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": True, "xcodebuild": False}), \
+         patch.object(wp, "_boot_android_emulator", _fake_boot_android), \
+         patch.object(wm, "_resolve_android_device_id", _fake_resolve):
+        r = wm.start(fl_dir, "mirror", "TransGlass_Pixel")
+        check("avd name triggers boot", booted_avd.get("avd") == "TransGlass_Pixel", str(booted_avd))
+        check("start uses resolved adb device id", created[-1][-1] == "emulator-5556", str(created[-1]))
+        wm.stop(fl_dir)
+
     # 非法输入：不支持的模式 / 非 flutter 项目。
     try:
         wm.start(fl_dir, "badmode")

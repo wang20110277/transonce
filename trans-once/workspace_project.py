@@ -177,9 +177,29 @@ def list_devices() -> dict:
                     merged = True
                     if existing["platform"] == "unknown":
                         existing["platform"] = dev["platform"]
+                    if not existing.get("state"):
+                        existing["state"] = dev.get("state")
                     break
             if not merged:
                 seen[dev["id"]] = dev
+    # Android AVD 补充（对齐 iOS simctl 的「未启动也列出」语义）：adb 只见
+    # 已启动的模拟器，AVD 关机时列表为空 → 前端无可选项无法预览。这里把
+    # emulator -list-avds 的 AVD 名单并入（id = avd 名，state = Shutdown，
+    # 预览启动时按需 headless 拉起）。同 AVD 已在线则跳过（adb 侧已有）。
+    if chains["adb"]:
+        online_avd_ids = {d["id"] for d in seen.values() if d.get("platform") == "android" and d.get("type") == "emulator"}
+        for avd in _list_avds():
+            if avd in online_avd_ids or any(
+                d.get("platform") == "android" and avd in d.get("name", "") for d in seen.values()
+            ):
+                continue
+            seen[avd] = {
+                "id": avd,  # AVD 名即 id：start 按 AVD 名拉起
+                "name": avd,
+                "platform": "android",
+                "type": "emulator",
+                "state": "Shutdown",
+            }
     items = list(seen.values())
     items.sort(key=lambda d: (0 if d["type"] == "emulator" else 1, d["name"]))
     return {"items": items, "toolchains": chains}
@@ -337,5 +357,74 @@ def _parse_adb_devices(payload: str | None) -> list[dict]:
                 break
         name = model or dev_id
         dev_type = "emulator" if dev_id.startswith("emulator-") or dev_id.startswith("host-") else "device"
-        out.append({"id": dev_id, "name": name, "platform": "android", "type": dev_type})
+        out.append({"id": dev_id, "name": name, "platform": "android", "type": dev_type, "state": "Booted"})
     return out
+
+
+def _list_avds() -> list[str]:
+    """本机 Android AVD 名单（`emulator -list-avds`，每行一个名字）。
+
+    工具缺席/失败返回空（尽力而为——与设备发现同语义）。"""
+    out = _run([_emulator_binary(), "-list-avds"], timeout=10)
+    if not out:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _emulator_binary() -> str:
+    """emulator 二进制路径：优先 which，缺席退 SDK 标准位置（brew cask 安装
+    的 commandlinetools 不在 PATH，uvicorn 子进程找不到——软链 adb 有，
+    emulator 没有，这里显式兜底）。"""
+    found = shutil.which("emulator")
+    if found:
+        return found
+    candidates = [
+        "/usr/local/share/android-commandlinetools/emulator/emulator",
+        f"{Path.home()}/Library/Android/sdk/emulator/emulator",
+    ]
+    for c in candidates:
+        if Path(c).is_file():
+            return c
+    return "emulator"
+
+
+def _boot_android_emulator(avd_name: str) -> bool:
+    """按需拉起 Android 模拟器（headless，预览镜像形态不需要窗口）。
+
+    幂等：adb 已见 emulator-xxx 在线时直接成功（模拟器是用户手动开的）。
+    拉起后等 sys.boot_completed=1（adb wait-for-device + getprop 轮询，
+    冷启动 30-90s——软渲染机更慢，超时 120s 返回 False 让 start 报可读错。"""
+    adb = shutil.which("adb")
+    if not adb:
+        return False
+    # 已有在线模拟器（用户手动开的同 AVD）→ 视为成功
+    try:
+        proc = subprocess.run(["adb", "devices"], capture_output=True, timeout=8, check=False, text=True)  # noqa: S603
+        for line in (proc.stdout or "").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].startswith("emulator-") and parts[1] == "device":
+                return True
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        subprocess.Popen(
+            [_emulator_binary(), "-avd", avd_name, "-no-window", "-no-audio", "-no-boot-anim", "-gpu", "swiftshader_indirect"],  # noqa: S603 — argv 白名单
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,  # 脱离进程组：后端重启不连带杀模拟器
+        )
+    except (FileNotFoundError, OSError):
+        return False
+    # 等 boot 完成
+    deadline = time.time() + 120.0
+    while time.time() < deadline:
+        try:
+            proc = subprocess.run(
+                [adb, "shell", "getprop", "sys.boot_completed"],  # noqa: S603 — argv 白名单
+                capture_output=True, timeout=8, check=False, text=True,
+            )
+            if proc.returncode == 0 and "1" in (proc.stdout or ""):
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        time.sleep(3)
+    return False
