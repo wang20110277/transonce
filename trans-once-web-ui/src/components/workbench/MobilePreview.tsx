@@ -492,10 +492,10 @@ function VideoMirror({
       bufOffset = 0;
     };
 
-    /** 取出 buffer 中所有完整 NAL（不含起始码），返回 NAL 数组。 */
-    const takeNals = (): { nals: Uint8Array[]; hasSps: boolean } => {
+    /** 取出 buffer 中所有完整 NAL（含 00 00 00 01 起始码，annexb 格式——
+     *  EncodedVideoChunk 要求带起始码），返回 NAL 数组。 */
+    const takeNals = (): { nals: Uint8Array[] } => {
       const nals: Uint8Array[] = [];
-      let hasSps = false;
       // 扫描起始码位置
       const starts: number[] = [];
       for (let i = 0; i < buf.length - 4; i++) {
@@ -508,15 +508,14 @@ function VideoMirror({
         const start = starts[s];
         const end = starts[s + 1];
         if (end - start > 5) {
-          nals.push(buf.subarray(start + 4, end));
-          if ((buf[start + 4] & 0x1f) === 7) hasSps = true;
+          nals.push(buf.subarray(start, end));
         }
       }
       // 尾部可能是不完整 NAL：只消费到最后一个完整边界
       if (starts.length >= 2) {
         bufOffset = starts[starts.length - 1];
       }
-      return { nals, hasSps };
+      return { nals };
     };
 
     const renderFrame = (frame: VideoFrame) => {
@@ -556,31 +555,47 @@ function VideoMirror({
           const { nals } = takeNals();
           if (nals.length === 0) continue;
 
-          // 延迟创建解码器：等第一个 SPS（configure 需要 codec 参数）
+          // 帧组装：一个访问单元 = SPS + PPS + IDR（key）或单 P 帧（delta）。
+          // SPS/PPS 是参数集不是可解码帧——不能单独作 EncodedVideoChunk（会
+          // 报解码错误），正确形态是拼进 IDR chunk（annexb in-band 参数集，
+          // 解码器自己解析）。
+          const pendingKey: Uint8Array[] = [];  // IDR 前的参数集累积
+          const flushKey = () => {
+            if (pendingKey.length === 0 || !decoder) return;
+            const total = pendingKey.reduce((n, a) => n + a.length, 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const a of pendingKey) { merged.set(a, off); off += a.length; }
+            decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: performance.now(), data: merged }));
+            pendingKey.length = 0;
+          };
+
           for (const nal of nals) {
-            const type = nal[0] & 0x1f;
+            const type = (nal[4] ?? 0) & 0x1f; // nal[4]：起始码后第 1 字节
             if (type === 7) {
-              // SPS：从参数集解析 codec string（baseline/high 通用主档即可）
-              // avc1.PPCCLL：profile_idc(8bit) constraint(8bit) level_idc(8bit)
-              const profile = nal[1];
-              const constraint = nal[2];
-              const level = nal[3];
+              // SPS → codec string（avc1.PPCCLL）configure 解码器
+              const profile = nal[5];
+              const constraint = nal[6];
+              const level = nal[7];
               const codecStr = `avc1.${profile.toString(16).padStart(2, "0")}${constraint.toString(16).padStart(2, "0")}${level.toString(16).padStart(2, "0")}`;
-              if (decoder) decoder.close();
+              if (decoder) {
+                try { decoder.close(); } catch { /* already closed */ }
+              }
               decoder = new VideoDecoder(callbacks);
               decoder.configure({ codec: codecStr, optimizeForLatency: true });
-              // SPS 本身也要喂给解码器（annexb 格式直接作为 EncodedVideoChunk）
-              decoder.decode(new EncodedVideoChunk({
-                type: "key",
-                timestamp: 0,
-                data: nal,
-              }));
-            } else if (decoder && (type === 5 || type === 1 || type === 8)) {
-              decoder.decode(new EncodedVideoChunk({
-                type: type === 5 ? "key" : "delta",
-                timestamp: performance.now(),
-                data: nal,
-              }));
+              pendingKey.push(nal);
+            } else if (type === 8) {
+              // PPS 参数集：拼进下一个 key chunk
+              pendingKey.push(nal);
+            } else if (type === 5) {
+              // IDR 关键帧：带参数集一起喂
+              if (decoder) {
+                pendingKey.push(nal);
+                flushKey();
+              }
+            } else if (type === 1 && decoder && pendingKey.length === 0) {
+              // P 帧：直接 delta
+              decoder.decode(new EncodedVideoChunk({ type: "delta", timestamp: performance.now(), data: nal }));
             }
           }
           // 解码器队列积压时排空（软渲染低帧率下不会积压，保险）
