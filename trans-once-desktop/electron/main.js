@@ -433,6 +433,20 @@ if (!app.requestSingleInstanceLock()) {
     installDevPreviewCorsHook();
     return boot();
   });
+  // 应用退出：通知后端回收移动预览资源（flutter run 进程 + 视频流 +
+  // 模拟器——软渲染模拟器常驻 20-40% CPU，不关会一直占着）。
+  // 无认证调内部停机端点（本机回环 + 生命周期性接口，非业务操作）；
+  // 失败静默（后端可能已先停）。macOS 关窗不退出，走 will-quit（真正退出）。
+  app.on('will-quit', () => {
+    try {
+      const req = net.request(`${BACKEND}/api/workspace/shutdown`, { method: 'POST' });
+      req.on('error', () => {});
+      req.end();
+      // 同步等一小会儿让请求真正发出（Electron 退出不等 pending 请求）。
+      const until = Date.now() + 1200;
+      while (Date.now() < until) { /* 自旋 1.2s：HTTP 往返本机 <50ms */ }
+    } catch { /* 后端缺席静默 */ }
+  });
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });

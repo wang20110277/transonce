@@ -216,22 +216,57 @@ def status(workdir: Path) -> dict:
 
 
 def stop(workdir: Path) -> dict:
-    """停止单个目录的移动预览（幂等）。"""
+    """停止单个目录的移动预览（幂等）：flutter run 进程 + 视频流 +
+    该会话设备的模拟器（防资源占用——软渲染模拟器常驻 20-40% CPU）。"""
     key = str(workdir)
+    devices: list[str] = []
     with _process_lock:
         entry = _processes.get(key)
         if entry:
             _terminate(entry)
+            devices.append(entry.get("device_id") or "")
             _processes.pop(key, None)
-        return _stopped_like_status("stopped", None)
+    stream_stop(workdir)
+    for device_id in devices:
+        _shutdown_device(device_id)
+    return _stopped_like_status("stopped", None)
 
 
 def stop_all() -> None:
-    """停止全部移动预览——lifespan 关停钩子，杜绝进程泄漏。"""
+    """停止全部移动预览——lifespan 关停钩子，杜绝进程泄漏（含模拟器回收）。"""
+    devices: list[str] = []
     with _process_lock:
         for entry in list(_processes.values()):
             _terminate(entry)
+            devices.append(entry.get("device_id") or "")
         _processes.clear()
+    for key in list(_STREAMS.keys()):
+        try:
+            stream_stop(Path(key))
+        except Exception:  # noqa: BLE001 — 关停兜底，单会话失败不拖垮其余
+            pass
+    for device_id in devices:
+        _shutdown_device(device_id)
+
+
+def _shutdown_device(device_id: str) -> None:
+    """关闭模拟器（防资源占用）：Android `adb emu kill`；iOS `simctl shutdown`。
+
+    只关模拟器（emulator-* / UDID 形态）——真机（序列号）绝不碰。
+    幂等：设备已关/掉线时命令失败静默忽略。"""
+    try:
+        if device_id.startswith("emulator-") or (device_id and device_id.replace("-", "").isdigit()):
+            subprocess.run(
+                ["adb", "-s", device_id, "emu", "kill"],  # noqa: S603 — argv 白名单
+                capture_output=True, timeout=10, check=False,
+            )
+        elif device_id and re.fullmatch(r"[0-9A-Fa-f-]{36}", device_id):
+            subprocess.run(
+                ["xcrun", "simctl", "shutdown", device_id],  # noqa: S603 — argv 白名单
+                capture_output=True, timeout=15, check=False,
+            )
+    except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+        pass  # 关停兜底：模拟器已关/工具缺席，静默
 
 
 def logs(workdir: Path) -> dict:

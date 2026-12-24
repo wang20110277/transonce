@@ -91,6 +91,22 @@ def root():
     return {"app": "transonce", "ok": True, "version": "1.0.0"}
 
 
+@app.post("/api/workspace/shutdown")
+def workspace_shutdown():
+    """桌面壳退出钩子（will-quit 无认证调用）：回收移动预览资源。
+
+    停全部移动预览会话——flutter run 进程、H264 视频流、模拟器
+    （adb emu kill / simctl shutdown——软渲染模拟器常驻 20-40% CPU，
+    应用退出不关会一直占着宿主机）。
+
+    安全性：仅本机回环语义的生命周期接口（与 /api/health 同级），
+    非业务操作、无租户数据；生产部署若暴露公网须由反代屏蔽本端点。"""
+    import workspace_mobile
+
+    workspace_mobile.stop_all()
+    return {"ok": True}
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True, "provider": agents.get_provider()}

@@ -12,6 +12,7 @@ Usage: python3 trans-once/tests/mobile_flow.py
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -221,7 +222,16 @@ DEV001          offline
         created.append(argv)
         return _FakeProc()
 
+    # stop 链路会顺带关模拟器（adb emu kill / simctl shutdown）——测试环境
+    # 无真设备，subprocess.run 拦截成空操作（记录调用断言形态）。
+    emu_kills: list[list[str]] = []
+
+    def _fake_run(argv, **kwargs):
+        emu_kills.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, b"", b"")  # type: ignore[arg-type]
+
     with patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.subprocess, "run", _fake_run), \
          patch.object(wm.shutil, "which", lambda name: f"/usr/local/bin/{name}" if name in ("flutter", "adb") else None), \
          patch.object(wp, "toolchains", lambda: {"flutter": True, "adb": False, "xcodebuild": False}):
         r1 = wm.start(fl_dir, "mirror", "emulator-5554")
@@ -242,6 +252,10 @@ DEV001          offline
         r4 = wm.stop(fl_dir)
         check("stop returns stopped", r4["status"] == "stopped")
         check("stop clears the entry", str(fl_dir) not in wm._processes)
+        # stop 顺带关闭会话设备的模拟器（adb emu kill，防资源占用）。
+        check("stop shuts down the session emulator", any(
+            argv[:4] == ["adb", "-s", "emulator-5554", "emu"] and argv[4] == "kill" for argv in emu_kills
+        ), str(emu_kills))
         r5 = wm.status(fl_dir)
         check("status after stop is stopped", r5["status"] == "stopped")
 
@@ -367,6 +381,8 @@ DEV001          offline
         adb_calls.append(argv)
         if "wm" in argv and "size" in argv:
             return _FakeAdbProc(0, "Physical size: 1080x2400\n")
+        if "emu" in argv and "kill" in argv:
+            return _FakeAdbProc(0, "")  # stop 链路关模拟器：测试环境空操作
         return _FakeAdbProc(0, "")
 
     with patch.object(wm.subprocess, "Popen", _fake_popen), \
@@ -398,6 +414,7 @@ DEV001          offline
     # adb 缺席拒绝。
     with patch.object(wm.shutil, "which", lambda name: "/usr/local/bin/flutter" if name == "flutter" else None), \
          patch.object(wm.subprocess, "Popen", _fake_popen), \
+         patch.object(wm.subprocess, "run", lambda argv, **kw: _FakeAdbProc(0, "")), \
          patch.object(wm, "_pump_frames", lambda entry: None), \
          patch.object(wm, "_consume_output", lambda entry: None):
         wm.start(fl_android, "mirror", "emulator-5554")
