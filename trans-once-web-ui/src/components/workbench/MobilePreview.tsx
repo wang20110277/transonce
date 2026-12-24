@@ -46,6 +46,10 @@ export function MobilePreview({
   // 没这个提示用户以为点击没反应）。
   const [tapPending, setTapPending] = useState(false);
   const statusRef = useRef<MobilePreviewStatus | null>(null);
+  // 解码器不可用降级回调（useRef 稳定引用——内联箭头函数会每次渲染变，
+  // 撞上 VideoMirror 的 effect 依赖导致「重订阅风暴」：POST stream/start +
+  // GET stream 每秒循环。空实现：降级由 useVideoStream 条件翻转自然实现）。
+  const fatalRef = useRef(() => {}).current;
   const pendingRevokeRef = useRef<string | null>(null);
   const tappingRef = useRef(false);
   statusRef.current = status;
@@ -131,6 +135,11 @@ export function MobilePreview({
       }, 8000);
       return () => clearInterval(timer);
     }
+    // 视频流镜像启用时跳过 PNG 帧泵（Android + WebCodecs 可用）：两套镜像
+    // 并行纯属浪费，且帧到达触发渲染又加剧 SSE 重挂。
+    const isAndroidMirror = status.mode === "mirror" && !!status.deviceId
+      && /^(emulator-|\d)/.test(status.deviceId) && "VideoDecoder" in window;
+    if (isAndroidMirror) return;
     // 镜像模式：长轮询等帧 → 拉帧渲染（帧泵在后端，前端只是消费者）。
     let alive = true;
     let objectUrl: string | null = null;
@@ -185,6 +194,8 @@ export function MobilePreview({
     if (!tid || !root || busy) return;
     setBusy(true);
     setError(null);
+    // 视频流会话与移动预览进程同停（screenrecord 循环进程回收）。
+    api.workspace.mobileStreamStop(tid, root).catch(() => {});
     api.workspace.mobileStop(tid, root)
       .then((s) => { setStatus(s); setFrameUrl(null); })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
@@ -320,7 +331,7 @@ export function MobilePreview({
             tid={tid}
             root={root ?? ""}
             deviceId={status?.deviceId ?? ""}
-            onFatal={() => { /* 解码不可用时降级回 PNG 帧泵（由 useVideoStream 翻转实现） */ }}
+            onFatal={fatalRef}
           />
         ) : running && status?.mode === "mirror" ? (
           /* L1 镜像：手机壳容器包帧图（margin auto 居中，溢出可滚动）。
@@ -591,14 +602,9 @@ function VideoMirror({
     };
   }, [tid, root, deviceId, onFatal]);
 
-  // 卸载时停流会话（后端 screenrecord 循环进程回收）。
-  useEffect(() => {
-    return () => {
-      if (tid && root) {
-        api.workspace.mobileStreamStop(tid, root).catch(() => {});
-      }
-    };
-  }, [tid, root]);
+  // 流会话生命周期归父组件（stop 按钮停止移动预览时一并停流）——
+  // 此处不卸载停流：切页签/hidden 重挂不该杀流（与 PNG 帧泵 keep-alive 一致），
+  // 且 React StrictMode 双挂载会在开发期 stop 刚 start 的流。
 
   const onTap = (e: ReactMouseEvent<HTMLCanvasElement>) => {
     if (!tid || !root || tappingRef.current) return;
