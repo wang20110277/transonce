@@ -756,15 +756,39 @@ export type DevServerStatus = {
   reason?: string | null;
 };
 
+/** 游戏静态预览服务状态（game 工作台，参考 ohmygame preview 模式）。 */
+export type GameServerStatus = {
+  status: "running" | "stopped";
+  port: number | null;
+  /** 实际服务的入口目录（绝对路径）：dist/ > build/web/ > 根 index.html。 */
+  entryDir: string | null;
+  ready: boolean;
+  /** 入口目录最新 mtime（变更监视基线，前端据此提示刷新预览）。 */
+  changedAt: number | null;
+  logTail: string | null;
+};
+
 /** 工作目录技术栈识别（Studio 形态自动切换依据，纯磁盘证据）。 */
 export type ProjectTypeInfo = {
-  /** web | flutter | android | ios | rn（rn 暂按 web 形态处理）。 */
-  form: "web" | "flutter" | "android" | "ios" | "rn";
+  /** web | flutter | android | ios | rn | godot | unity | unreal。 */
+  form: "web" | "flutter" | "android" | "ios" | "rn" | "godot" | "unity" | "unreal";
   /** Studio 面板形态：flutter/android → android；ios → ios；其余 web。 */
   studioForm: "web" | "android" | "ios";
+  /** 建议的工作台插件：web/flutter/android/ios/rn → dev；游戏引擎 → game。 */
+  workbench: "dev" | "game";
   confidence: "high" | "low";
   evidence: string[];
   suggestedCommand: string;
+};
+
+/** 工作台插件安装态（插件管理列表项，注册表元数据在前端 registry）。 */
+export type WorkbenchPluginState = {
+  pluginId: string;
+  installed: boolean;
+  enabled: boolean;
+  builtin: boolean;
+  installedAt: string | null;
+  installedBy: string | null;
 };
 
 /** 移动设备信息（flutter devices + simctl + adb devices 合并去重）。 */

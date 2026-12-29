@@ -4,11 +4,11 @@ import type {
   PipelineRun, Project, Requirement, Role, System, Codebase, TenantDetail,
   TenantSummary, TestRun, AgentRun, ActivityEvent, GitlabConnection, GitRepo,
   RepoAccessRequest, RepoAccessRole, AlertChannel, AlertChannelInput, AlertDelivery,
-  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus,
+  WorkbenchEntry, WorkbenchFile, WorkbenchGitStatus, GitCommit, DevServerStatus, GameServerStatus,
   JenkinsConnection, JenkinsJob, IntegrationsSummary, StorageEndpointView,
   TerminalSessionInfo, TerminalFrame, SshHost, SshHostInput,
   PrometheusEndpointView, PromSample, PromSeries, PromTarget, PromSyncResult,
-  ProjectTypeInfo, DeviceList, MobilePreviewStatus,
+  ProjectTypeInfo, DeviceList, MobilePreviewStatus, WorkbenchPluginState,
 } from "../types";
 
 const BASE = "/api";
@@ -380,9 +380,43 @@ export const api = {
       post<DevServerStatus>(`${T(tid)}/workspace/dev/stop`, { root }),
     devLogs: (tid: string, root: string) =>
       get<{ log: string; port: number | null; status: string }>(`${T(tid)}/workspace/dev/logs?root=${encodeURIComponent(root)}`),
+    // 游戏预览（game 工作台）：静态游戏服务 启动/状态/变更监视/停止/日志。
+    gameStart: (tid: string, root: string, entry?: string) =>
+      post<GameServerStatus>(`${T(tid)}/workspace/game/start`, { root, entry }),
+    gameStatus: (tid: string, root: string) =>
+      get<GameServerStatus>(`${T(tid)}/workspace/game/status?root=${encodeURIComponent(root)}`),
+    gameChanges: (tid: string, root: string) =>
+      get<{ changedAt: number | null; changed: boolean }>(`${T(tid)}/workspace/game/changes?root=${encodeURIComponent(root)}`),
+    gameStop: (tid: string, root: string) =>
+      post<GameServerStatus>(`${T(tid)}/workspace/game/stop`, { root }),
+    gameLogs: (tid: string, root: string) =>
+      get<{ log: string; port: number | null; status: string }>(`${T(tid)}/workspace/game/logs?root=${encodeURIComponent(root)}`),
+    /** 游戏资源带认证拉取 → blob URL（资源页签缩略图/音频/文本预览用）。
+     *  走 /game/asset 原始字节端点（/workspace/file 是 UTF-8 文本语义，
+     *  二进制资产会损坏）。 */
+    assetBlob: async (tid: string, path: string, root: string): Promise<string> => {
+      const token = getToken();
+      const url = `${BASE}/tenants/${tid}/workspace/game/asset?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`;
+      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) throw new Error(`资源拉取失败（${res.status}）`);
+      return URL.createObjectURL(await res.blob());
+    },
+    /** 游戏资源 <audio> 直连 URL（带 token 的 fetch 无法用于媒体元素——
+     *  音频预览先经 assetBlob 转 blob URL 再赋 src）。 */
+    assetUrl: (tid: string, path: string, root: string) =>
+      `${BASE}/tenants/${tid}/workspace/game/asset?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`,
     // 移动工作台：项目类型识别（Studio 形态自动切换）+ 设备发现。
     projectType: (tid: string, root?: string) =>
       get<ProjectTypeInfo>(`${T(tid)}/workspace/project-type${root ? `?root=${encodeURIComponent(root)}` : ""}`),
+    // 工作台插件安装态（插件管理 + 安装制）：列表 / 轻量已安装列表 / 四动作。
+    plugins: (tid: string) =>
+      get<{ items: WorkbenchPluginState[] }>(`${T(tid)}/workspace/plugins`),
+    installedPlugins: (tid: string) =>
+      get<{ items: string[] }>(`${T(tid)}/workspace/plugins/installed`),
+    pluginAction: (tid: string, pluginId: string, action: "install" | "uninstall" | "enable" | "disable") =>
+      post<{ pluginId: string; installed: boolean; enabled?: boolean }>(
+        `${T(tid)}/workspace/plugins/${encodeURIComponent(pluginId)}/${action}`, {},
+      ),
     devices: (tid: string) =>
       get<DeviceList>(`${T(tid)}/workspace/devices`),
     // 移动预览（flutter run）：启动/状态/停止/日志 + 帧长轮询。

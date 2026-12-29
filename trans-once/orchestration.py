@@ -1303,6 +1303,10 @@ def _handle_runserver(
     project = workspace_project.detect_project_type(base)
     if project["form"] in ("flutter", "android", "ios"):
         return _handle_mobile_runserver(ctx, message, base, project)
+    # 游戏项目（godot/unity/unreal 或 HTML5 游戏目录）→ 游戏静态预览服务
+    # （game 工作台）：HTML5 游戏不需要 dev server，游戏目录即静态站点。
+    if project["workbench"] == "game" or _is_html5_game_dir(base):
+        return _handle_game_runserver(ctx, message, base, project)
 
     import workspace_dev
 
@@ -1465,6 +1469,57 @@ def _handle_mobile_runserver(
         )
     action_result["status"] = result.get("status")
     return reply, action_result
+
+
+def _is_html5_game_dir(base) -> bool:
+    """HTML5 游戏目录判定（磁盘证据，不执行代码）：根/dist/build/web 有
+    index.html 且目录里没有 package.json（有 package.json 的走 dev server
+    链路——Vite 项目即使产物是游戏也保留 HMR 开发体验）。"""
+    has_index = any(
+        (base / rel / "index.html").is_file()
+        for rel in (".", "dist", "build/web", "build", "public")
+    )
+    return has_index and not (base / "package.json").is_file()
+
+
+def _handle_game_runserver(
+    ctx: TenantContext, message: str, base, project: dict,
+) -> tuple[str, dict]:
+    """游戏项目（HTML5 / Godot Web 导出）的「启动并预览」：静态游戏服务链路。
+
+    参考 ohmygame 的预览模型：游戏目录本身就是可服务站点，每目录一个绑
+    127.0.0.1 的只读静态服务（入口发现 dist/ > build/web/ > 根 index.html），
+    秒级就绪、无编译期。action_result 用 kind=gamepreview 区分（前端
+    GameWorkbench 面板接手渲染）。"""
+    import workspace_game
+
+    action = "stop" if any(k in message for k in _RUNSERVER_STOP_KEYS) else "start"
+    if action == "stop":
+        workspace_game.stop(base)
+        log_activity(ctx, "workspace.game_stopped_by_chat", {"workdir": str(base)})
+        return (
+            "游戏预览已停止。需要再跑起来时说「启动并预览」即可。",
+            {"kind": "gamepreview", "status": "stopped", "port": None},
+        )
+
+    result = workspace_game.start(base)
+    log_activity(ctx, "workspace.game_started_by_chat", {
+        "workdir": str(base), "entryDir": result.get("entryDir"), "port": result.get("port"),
+    })
+    form = project.get("form") or "web"
+    if form == "godot":
+        engine_hint = "Godot Web 导出"
+    elif form in ("unity", "unreal"):
+        engine_hint = f"{form} Web 构建"
+    else:
+        engine_hint = "HTML5 游戏"
+    return (
+        f"游戏预览已就绪（{engine_hint}，http://127.0.0.1:{result['port']}）——"
+        "右侧游戏工作台「运行」页签正在渲染。改游戏文件后点刷新（或等变更提示）即可看到最新画面，"
+        "说「停掉服务器」可随时停止。",
+        {"kind": "gamepreview", "status": result["status"], "port": result["port"], "form": form},
+    )
+
 
 QUESTION_HINTS = (
     "怎么", "如何", "是什么", "为什么", "能否", "是否可以", "介绍", "说明",

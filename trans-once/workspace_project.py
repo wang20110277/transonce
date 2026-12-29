@@ -29,17 +29,50 @@ FLUTTER_DEVICES_TIMEOUT_SECONDS = 3.0
 # form → Studio 形态（flutter 项目双端可预览，前端默认按 android 面板展示）。
 FORM_TO_STUDIO_FORM = {"web": "web", "rn": "web", "flutter": "android", "android": "android", "ios": "ios"}
 
+# form → 工作台插件建议（安装制下只作「建议安装/切换」提示，不强制）。
+# web/flutter/android/ios/rn 都归 dev（开发工作台）；游戏引擎目录归 game。
+FORM_TO_WORKBENCH = {
+    "web": "dev", "rn": "dev", "flutter": "dev", "android": "dev", "ios": "dev",
+    "godot": "game", "unity": "game", "unreal": "game",
+}
+
 
 def detect_project_type(workdir: Path) -> dict:
     """识别工作目录的技术栈（顺序判定，命中即返回）。
 
-    返回 {"form": "web"|"flutter"|"android"|"ios"|"rn",
+    返回 {"form": "web"|"flutter"|"android"|"ios"|"rn"|"godot"|"unity"|"unreal",
           "studioForm": "web"|"android"|"ios",
+          "workbench": "dev"|"game",
           "confidence": "high"|"low",
           "evidence": [证据文件相对路径],
           "suggestedCommand": str}
     空目录/无法判定 → web + low（Studio 默认形态）。"""
     evidence: list[str] = []
+
+    # 游戏引擎：godot（project.godot）/ unity（ProjectSettings）/
+    # unreal（*.uproject）——归 game 工作台（安装制下仅作建议）。
+    if (workdir / "project.godot").is_file():
+        return {
+            "form": "godot", "studioForm": "web", "workbench": "game", "confidence": "high",
+            "evidence": ["project.godot"],
+            "suggestedCommand": "godot --path .",
+        }
+    if (workdir / "ProjectSettings" / "ProjectVersion.txt").is_file():
+        return {
+            "form": "unity", "studioForm": "web", "workbench": "game", "confidence": "high",
+            "evidence": ["ProjectSettings/ProjectVersion.txt"],
+            "suggestedCommand": "unity-editor -project .",
+        }
+    try:
+        for child in workdir.iterdir():
+            if child.is_file() and child.name.lower().endswith(".uproject"):
+                return {
+                    "form": "unreal", "studioForm": "web", "workbench": "game", "confidence": "high",
+                    "evidence": [child.name],
+                    "suggestedCommand": "open " + child.name,
+                }
+    except OSError:
+        pass
 
     # Flutter：pubspec.yaml 声明 flutter 依赖（sdk: flutter 或 flutter 包名）。
     pubspec = workdir / "pubspec.yaml"
@@ -50,7 +83,7 @@ def detect_project_type(workdir: Path) -> dict:
             text = ""
         if "flutter:" in text or "sdk: flutter" in text:
             return {
-                "form": "flutter", "studioForm": "android", "confidence": "high",
+                "form": "flutter", "studioForm": "android", "workbench": "dev", "confidence": "high",
                 "evidence": ["pubspec.yaml"],
                 "suggestedCommand": "flutter run",
             }
@@ -60,20 +93,20 @@ def detect_project_type(workdir: Path) -> dict:
     for rel in ("gradlew", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"):
         if (workdir / rel).is_file():
             return {
-                "form": "android", "studioForm": "android", "confidence": "high",
+                "form": "android", "studioForm": "android", "workbench": "dev", "confidence": "high",
                 "evidence": [rel],
                 "suggestedCommand": "./gradlew installDebug",
             }
     if (workdir / "app" / "build.gradle").is_file() or (workdir / "app" / "build.gradle.kts").is_file():
         return {
-            "form": "android", "studioForm": "android", "confidence": "high",
+            "form": "android", "studioForm": "android", "workbench": "dev", "confidence": "high",
             "evidence": ["app/build.gradle"],
             "suggestedCommand": "./gradlew installDebug",
         }
     # AndroidManifest 顶层（无 gradle 的纯视图项目罕见，仍算证据）。
     if (workdir / "app" / "src" / "main" / "AndroidManifest.xml").is_file():
         return {
-            "form": "android", "studioForm": "android", "confidence": "low",
+            "form": "android", "studioForm": "android", "workbench": "dev", "confidence": "low",
             "evidence": ["app/src/main/AndroidManifest.xml"],
             "suggestedCommand": "./gradlew installDebug",
         }
@@ -87,7 +120,7 @@ def detect_project_type(workdir: Path) -> dict:
         name = child.name.lower()
         if child.is_dir() and (name.endswith(".xcodeproj") or name.endswith(".xcworkspace")) and name != "pod.xcodeproj":
             return {
-                "form": "ios", "studioForm": "ios", "confidence": "high",
+                "form": "ios", "studioForm": "ios", "workbench": "dev", "confidence": "high",
                 "evidence": [child.name],
                 "suggestedCommand": "xcodebuild -scheme Debug",
             }
@@ -107,14 +140,14 @@ def detect_project_type(workdir: Path) -> dict:
                     deps.update(value)
         if "react-native" in deps or "expo" in deps or "npx-expo" in deps:
             return {
-                "form": "rn", "studioForm": "web", "confidence": "high",
+                "form": "rn", "studioForm": "web", "workbench": "dev", "confidence": "high",
                 "evidence": ["package.json"],
                 "suggestedCommand": "npm run start",
             }
         evidence.append("package.json")
 
     return {
-        "form": "web", "studioForm": "web", "confidence": "low",
+        "form": "web", "studioForm": "web", "workbench": "dev", "confidence": "low",
         "evidence": evidence,
         "suggestedCommand": "npm run dev",
     }

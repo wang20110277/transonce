@@ -10,6 +10,7 @@ workspace_fs 消毒锚定，ValueError 统一转 400。
 照常写 activity_events 审计。
 """
 import asyncio
+import mimetypes
 import os
 from pathlib import Path
 from urllib.parse import quote as _urlquote
@@ -21,13 +22,14 @@ import serializers
 import storage
 import workspace_dev
 import workspace_fs
+import workspace_game
 import workspace_git
 import workspace_mobile
 import workspace_project
 import workspace_publish
 import workspace_ssh
 import workspace_terminal
-from db import execute_returning, fetch_all, fetch_one
+from db import execute, execute_returning, fetch_all, fetch_one
 from deps import get_current_user, load_tenant_context, log_activity
 from security import decrypt_secret, encrypt_secret
 
@@ -842,6 +844,112 @@ def mobile_stream_stop(
     return {"ok": True}
 
 
+# --- 游戏预览（game 工作台：静态游戏服务，参考 ohmygame preview 模式）-------
+#
+# HTML5 游戏（零依赖单页 / Phaser / Three.js / Godot Web 导出）不需要 npm
+# dev server：游戏目录本身就是静态站点。workspace_game 每目录起一个绑
+# 127.0.0.1 的只读静态服务（入口发现 dist/ > build/web/ > 根 index.html），
+# 前端 iframe 直连。端点语义与 dev/* 对齐（start 幂等 / status 轮询 /
+# stop 可停 / logs 诊断），另加 changes（变更监视——静态服务无 HMR，
+# 前端轮询 changedAt 提示「游戏文件已变更，刷新预览」）。
+#
+# 目录解析与终端同策略（_terminal_cwd）：本机白名单目录优先，root 缺省
+# 回落沙箱工作区根——沙箱里的原型/游戏产物同样可预览（smoke 走这条）。
+
+
+def _game_cwd(tenant_id: str, user: dict, root: str | None) -> Path:
+    value = (root or "").strip()
+    if value and value != "browse":
+        try:
+            resolved = workspace_fs.resolve_local_workdir(value)
+        except ValueError as exc:
+            raise _bad_request(exc)
+        if resolved is not None:
+            return resolved
+    return workspace_fs.workspace_root(tenant_id, str(user["id"]))
+
+
+@router.post("/workspace/game/start")
+def game_start(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    """启动工作目录的游戏静态预览服务（幂等），预览区用返回端口直连。
+
+    entry 为服务子目录（相对 root，可空 = 自动发现 index.html）。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _game_cwd(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    entry = (body.get("entry") or "").strip() or None
+    try:
+        result = workspace_game.start(base, entry)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.game_started", {"workdir": str(base), "entryDir": result.get("entryDir"), "port": result.get("port")})
+    return result
+
+
+@router.get("/workspace/game/status")
+def game_status(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    base = _game_cwd(tenant_id, user, root)
+    return workspace_game.status(base)
+
+
+@router.get("/workspace/game/changes")
+def game_changes(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """入口目录变更监视（mtime 扫描）：changed=true 提示前端刷新预览。"""
+    load_tenant_context(user, tenant_id)
+    base = _game_cwd(tenant_id, user, root)
+    return workspace_game.changes(base)
+
+
+@router.post("/workspace/game/stop")
+def game_stop(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    ctx = load_tenant_context(user, tenant_id)
+    base = _game_cwd(tenant_id, ctx.user, (body.get("root") or "").strip() or None)
+    result = workspace_game.stop(base)
+    log_activity(ctx, "workspace.game_stopped", {"workdir": str(base)})
+    return result
+
+
+@router.get("/workspace/game/logs")
+def game_logs(
+    tenant_id: str,
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    load_tenant_context(user, tenant_id)
+    base = _game_cwd(tenant_id, user, root)
+    return workspace_game.logs(base)
+
+
+@router.get("/workspace/game/asset")
+def game_asset(
+    tenant_id: str,
+    path: str = Query(...),
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """游戏资源原始字节（图片/音频内嵌预览用——/workspace/file 是 UTF-8
+    文本语义，二进制资产会损坏）。路径消毒同 read_file；MIME 按扩展名
+    推断，未知类型 octet-stream。"""
+    load_tenant_context(user, tenant_id)
+    base = _game_cwd(tenant_id, user, root)
+    try:
+        target = workspace_fs.resolve_in_root(base, path)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    if not target.is_file():
+        raise HTTPException(404, "资源不存在")
+    mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return Response(content=target.read_bytes(), media_type=mime)
+
+
 # --- 终端（本地工作台「终端」页签——PTY 会话 + 帧式长轮询） --------------------
 #
 # 模型参考 dsh-better-sidebar 的宿主终端服务：进程生命周期归后端，前端视图
@@ -1432,3 +1540,120 @@ async def ssh_session_close(
         log_activity(ctx, "workspace.ssh_session_closed", {"sessionId": sid})
     return {"ok": closed}
 
+
+
+# --- 工作台插件安装态（插件管理 + 安装制）------------------------------------
+#
+# 右栏 Studio 区是插件槽位：工作台（dev/game/video…）是编译期打包的可信代码，
+# 「安装」是租户级启用动作（落库本表），不是下载执行。注册表白名单与前端
+# registry.ts 同源维护（新增工作台 = 前端注册表加一行 + 这里加一个 id）。
+# 默认不装：新租户/存量租户初始安装态为空，Studio 区显示引导空态，管理员
+# 在插件管理按需安装。个人激活态（上次用的工作台）另存 localStorage。
+
+# 编译期注册表白名单（与前端 src/components/workbench/host/registry.ts 对齐）。
+WORKBENCH_PLUGIN_IDS = {"dev", "game", "video"}
+# 内置插件：安装后不可卸载（API 400），只能停用——防止误删唯一基础工作台。
+WORKBENCH_BUILTIN_PLUGIN_IDS = {"dev"}
+
+
+def _plugin_row(tenant_id: str, plugin_id: str) -> dict | None:
+    return fetch_one(
+        "SELECT * FROM workbench_plugins WHERE tenant_id = %s AND plugin_id = %s",
+        (tenant_id, plugin_id),
+    )
+
+
+@router.get("/workspace/plugins")
+def plugins_list(tenant_id: str, user: dict = Depends(get_current_user)):
+    """注册表元数据 LEFT JOIN 安装态（插件管理列表：全部插件 + 各自状态）。"""
+    load_tenant_context(user, tenant_id)
+    rows = {
+        r["plugin_id"]: r
+        for r in fetch_all(
+            "SELECT * FROM workbench_plugins WHERE tenant_id = %s", (tenant_id,)
+        )
+    }
+    items = []
+    for pid in sorted(WORKBENCH_PLUGIN_IDS):
+        row = rows.get(pid)
+        items.append({
+            "pluginId": pid,
+            "installed": row is not None,
+            "enabled": bool(row["enabled"]) if row else False,
+            "builtin": pid in WORKBENCH_BUILTIN_PLUGIN_IDS,
+            "installedAt": row["installed_at"].isoformat() if row else None,
+            "installedBy": str(row["installed_by"]) if row and row.get("installed_by") else None,
+        })
+    return {"items": items}
+
+
+@router.get("/workspace/plugins/installed")
+def plugins_installed(tenant_id: str, user: dict = Depends(get_current_user)):
+    """轻量端点：已安装且启用的 plugin_id 列表（Studio 区启动时拉）。"""
+    load_tenant_context(user, tenant_id)
+    rows = fetch_all(
+        "SELECT plugin_id FROM workbench_plugins "
+        "WHERE tenant_id = %s AND enabled ORDER BY installed_at",
+        (tenant_id,),
+    )
+    return {"items": [r["plugin_id"] for r in rows if r["plugin_id"] in WORKBENCH_PLUGIN_IDS]}
+
+
+@router.post("/workspace/plugins/{plugin_id}/install")
+def plugin_install(tenant_id: str, plugin_id: str, user: dict = Depends(get_current_user)):
+    ctx = load_tenant_context(user, tenant_id, "role.manage")
+    if plugin_id not in WORKBENCH_PLUGIN_IDS:
+        raise HTTPException(400, "未知的工作台插件")
+    row = _plugin_row(tenant_id, plugin_id)
+    if row is None:
+        row = fetch_one(
+            "INSERT INTO workbench_plugins (tenant_id, plugin_id, enabled, installed_by) "
+            "VALUES (%s, %s, TRUE, %s) RETURNING *",
+            (tenant_id, plugin_id, user["id"]),
+        )
+        log_activity(ctx, "workspace.plugin_installed", {"pluginId": plugin_id})
+    # 幂等：已装则 no-op 返回现状（停用过的装回 = 只返回，不翻转 enabled）。
+    return {"pluginId": plugin_id, "installed": True, "enabled": bool(row["enabled"])}
+
+
+@router.post("/workspace/plugins/{plugin_id}/uninstall")
+def plugin_uninstall(tenant_id: str, plugin_id: str, user: dict = Depends(get_current_user)):
+    ctx = load_tenant_context(user, tenant_id, "role.manage")
+    if plugin_id not in WORKBENCH_PLUGIN_IDS:
+        raise HTTPException(400, "未知的工作台插件")
+    if plugin_id in WORKBENCH_BUILTIN_PLUGIN_IDS:
+        raise HTTPException(400, "内置插件不可卸载，只能停用")
+    row = _plugin_row(tenant_id, plugin_id)
+    if row is not None:
+        execute("DELETE FROM workbench_plugins WHERE tenant_id = %s AND plugin_id = %s",
+                (tenant_id, plugin_id))
+        log_activity(ctx, "workspace.plugin_uninstalled", {"pluginId": plugin_id})
+    return {"pluginId": plugin_id, "installed": False}
+
+
+@router.post("/workspace/plugins/{plugin_id}/enable")
+def plugin_enable(tenant_id: str, plugin_id: str, user: dict = Depends(get_current_user)):
+    return _plugin_set_enabled(tenant_id, plugin_id, user, True)
+
+
+@router.post("/workspace/plugins/{plugin_id}/disable")
+def plugin_disable(tenant_id: str, plugin_id: str, user: dict = Depends(get_current_user)):
+    return _plugin_set_enabled(tenant_id, plugin_id, user, False)
+
+
+def _plugin_set_enabled(tenant_id: str, plugin_id: str, user: dict, enabled: bool) -> dict:
+    ctx = load_tenant_context(user, tenant_id, "role.manage")
+    if plugin_id not in WORKBENCH_PLUGIN_IDS:
+        raise HTTPException(400, "未知的工作台插件")
+    row = _plugin_row(tenant_id, plugin_id)
+    if row is None:
+        raise HTTPException(404, "插件尚未安装")
+    if bool(row["enabled"]) != enabled:
+        execute(
+            "UPDATE workbench_plugins SET enabled = %s "
+            "WHERE tenant_id = %s AND plugin_id = %s",
+            (enabled, tenant_id, plugin_id),
+        )
+        log_activity(ctx, "workspace.plugin_enabled" if enabled else "workspace.plugin_disabled",
+                     {"pluginId": plugin_id})
+    return {"pluginId": plugin_id, "installed": True, "enabled": enabled}

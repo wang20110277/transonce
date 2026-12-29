@@ -52,6 +52,10 @@ async def lifespan(app: FastAPI):
     import workspace_mobile
 
     workspace_mobile.stop_all()
+    # 游戏静态预览服务（game 工作台）：服务线程 + socket 一并回收。
+    import workspace_game
+
+    workspace_game.stop_all()
     # 终端 PTY 同理：lifespan 退出时杀掉全部会话（幂等）。
     import workspace_terminal
 

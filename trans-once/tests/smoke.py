@@ -473,6 +473,75 @@ def _last_activity_type(tenant_id: str, token: str) -> str | None:
     return (events[0].get("type") if events else None) if isinstance(events, list) else None
 
 
+def section_workbench_plugins(tenant_id: str, admin: dict, product_token: str) -> None:
+    """工作台插件安装态一节：默认空 → 安装/启停/卸载 → 内置不可卸载 → 权限。
+
+    幂等：先卸载 game（历史中断遗留），再从「默认空」开始全链路验证。
+    product（产品负责人）无 role.manage → 写操作 403；读操作登录即可。"""
+    print("\n[workbench plugins]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    # 幂等：清掉历史中断可能遗留的安装行（game 可卸载；dev 卸载会被 400 拒绝）。
+    call("POST", f"{base}/workspace/plugins/game/uninstall", {}, token=admin_token, expect=None)
+
+    # 默认空态：迁移不种子，初始安装态为空（产品决策）。
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("plugins default empty (no seed)", installed.get("items") == [], str(installed))
+
+    # 列表 = 注册表元数据 LEFT JOIN 安装态：全部插件可见，均未安装。
+    _, plist = call("GET", f"{base}/workspace/plugins", token=admin_token)
+    ids = [i["pluginId"] for i in plist.get("items", [])]
+    check("plugin list covers registry", "dev" in ids and "game" in ids, str(ids))
+    check("plugin list all uninstalled by default",
+          all(not i["installed"] for i in plist.get("items", [])), str(plist)[:200])
+    check("dev marked builtin", next((i for i in plist["items"] if i["pluginId"] == "dev"), {}).get("builtin") is True)
+
+    # 权限：写操作需要 role.manage（产品负责人预设角色没有该权限点）。
+    status, _ = call("POST", f"{base}/workspace/plugins/dev/install", {}, token=product_token, expect=None)
+    check("install requires role.manage", status == 403, f"status {status}")
+    status, _ = call("GET", f"{base}/workspace/plugins", token=product_token)
+    check("plugin list readable by member", status == 200, f"status {status}")
+
+    # 未知插件：白名单外 400。
+    status, _ = call("POST", f"{base}/workspace/plugins/nope/install", {}, token=admin_token, expect=None)
+    check("unknown plugin rejected", status == 400, f"status {status}")
+
+    # 安装 dev（内置）：启用态出现在 installed；重复安装幂等。
+    call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("dev installed and enabled", installed.get("items") == ["dev"], str(installed))
+    call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("install idempotent", installed.get("items") == ["dev"], str(installed))
+    check("install audited", _last_activity_type(tenant_id, admin_token) == "workspace.plugin_installed")
+
+    # 内置插件不可卸载（API 400）。
+    status, body = call("POST", f"{base}/workspace/plugins/dev/uninstall", {}, token=admin_token, expect=None)
+    check("builtin uninstall rejected", status == 400, f"status {status} {str(body)[:80]}")
+
+    # 停用 → installed 消失；启用 → 回来。
+    call("POST", f"{base}/workspace/plugins/dev/disable", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("disabled plugin hidden from installed", installed.get("items") == [], str(installed))
+    call("POST", f"{base}/workspace/plugins/dev/enable", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("enabled plugin back in installed", installed.get("items") == ["dev"], str(installed))
+
+    # game：安装 → 卸载（非内置可卸载，删行）。
+    call("POST", f"{base}/workspace/plugins/game/install", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("game installed", set(installed.get("items") or []) == {"dev", "game"}, str(installed))
+    call("POST", f"{base}/workspace/plugins/game/uninstall", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("game uninstalled", installed.get("items") == ["dev"], str(installed))
+    check("uninstall audited", _last_activity_type(tenant_id, admin_token) == "workspace.plugin_uninstalled")
+
+    # 未安装插件的 enable/disable：404（不隐式安装）。
+    status, _ = call("POST", f"{base}/workspace/plugins/game/enable", {}, token=admin_token, expect=None)
+    check("enable uninstalled plugin is 404", status == 404, f"status {status}")
+
+
 def section_workspace(tenant_id: str, admin: dict, product_token: str) -> None:
     """本地工作台一节：树 → 读写 → 条目操作 → git 状态 → 发布 → 制品落库。
 
@@ -555,6 +624,144 @@ def section_workspace(tenant_id: str, admin: dict, product_token: str) -> None:
             check("prototype previewPath readable", "hello" in str(pf.get("content", ""))[:400])
     else:
         print("  · SMOKE_PROTOTYPE 未设置 — 原型生成节 SKIP")
+
+
+def section_workspace_game(tenant_id: str, admin: dict, product_token: str) -> None:
+    """游戏工作台一节：静态游戏预览服务（沙箱工作区根，无需本机白名单目录）。
+
+    链路：写 index.html → game/start（入口发现根 index.html）→ status
+    running → game/asset 二进制资源 → changes 变更监视 → stop。"""
+    print("\n[workspace-game]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    # 幂等清理：先停可能遗留的服务，再删夹具目录。
+    call("POST", f"{base}/workspace/game/stop", {"root": ""}, token=admin_token, expect=None)
+    call("DELETE", f"{base}/workspace/entries?path=smoke-game", token=admin_token, expect=None)
+
+    call("POST", f"{base}/workspace/entries",
+         {"parentPath": "", "name": "smoke-game", "type": "dir"}, token=admin_token)
+    call("PUT", f"{base}/workspace/file",
+         {"path": "smoke-game/index.html", "content": "<html><body>smoke game</body></html>"},
+         token=admin_token)
+
+    # 入口发现：根 index.html → start 即 running（静态服务无编译期）。
+    status, started = call("POST", f"{base}/workspace/game/start",
+                           {"root": "", "entry": "smoke-game"}, token=admin_token, expect=None)
+    if status != 200:
+        check("game start accepted", False, f"status {status} {str(started)[:200]}")
+        call("DELETE", f"{base}/workspace/entries?path=smoke-game", token=admin_token, expect=None)
+        return
+    check("game start running", started.get("status") == "running" and started.get("port"), str(started)[:160])
+    check("game entryDir anchored at smoke-game", str(started.get("entryDir", "")).endswith("smoke-game"), str(started.get("entryDir")))
+
+    port = started.get("port")
+    status, again = call("POST", f"{base}/workspace/game/start", {"root": "", "entry": "smoke-game"}, token=admin_token)
+    check("game start idempotent (same port)", again.get("port") == port, str(again)[:120])
+
+    # HTTP 取回游戏页面（静态服务真的在工作）。
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/index.html", timeout=5) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+        check("game page served over HTTP", "smoke game" in body)
+    except Exception as e:  # noqa: BLE001
+        check("game page served over HTTP", False, str(e))
+
+    # 二进制资源端点（图片内嵌预览的数据源）：未带认证 → 401/403。
+    call("PUT", f"{base}/workspace/file",
+         {"path": "smoke-game/hero.txt", "content": "asset-bytes"}, token=admin_token)
+    asset_url = f"{base}/workspace/game/asset?path=smoke-game%2Fhero.txt"
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:9005{asset_url}", timeout=5) as resp:
+            check("asset endpoint requires auth", False, f"status {resp.status}")
+    except urllib.error.HTTPError as e:
+        check("asset endpoint requires auth", e.code in (401, 403), f"code {e.code}")
+    except Exception as e:  # noqa: BLE001
+        check("asset endpoint requires auth", False, str(e))
+
+    # 带认证取回资源字节（前端资源页签的数据链路）。
+    status, _ = call("GET", asset_url, token=admin_token, expect=None)
+    check("asset endpoint serves bytes with auth", status == 200, f"status {status}")
+
+    # 变更监视：changes 返回 changedAt 基线。
+    status, changes = call("GET", f"{base}/workspace/game/changes?root=&t=smoke-game", token=admin_token, expect=None)
+    check("game changes endpoint reachable", status == 200 and "changedAt" in changes, f"status {status}")
+
+    status, stopped = call("POST", f"{base}/workspace/game/stop", {"root": ""}, token=admin_token)
+    check("game stop ok", status == 200 and stopped.get("status") == "stopped", str(stopped)[:120])
+
+    call("DELETE", f"{base}/workspace/entries?path=smoke-game", token=admin_token, expect=None)
+
+
+def section_workspace_plugins(tenant_id: str, admin: dict, product_token: str) -> None:
+    """工作台插件安装态一节：列表/安装/卸载/启停/内置不可卸载/权限门。
+
+    默认空态是产品决策：迁移不种子任何插件，初始安装态为空。安装是
+    租户级启用动作（role.manage），写 activity_events 审计。"""
+    print("\n[workspace-plugins]")
+    base = f"/api/tenants/{tenant_id}"
+    admin_token = admin["token"]
+
+    # 初始安装态为空（默认不装）。
+    _, items = call("GET", f"{base}/workspace/plugins", token=admin_token)
+    ids = [i["pluginId"] for i in items.get("items", [])]
+    check("plugin registry lists dev+game", "dev" in ids and "game" in ids, str(ids))
+    check("plugins default to uninstalled", all(not i["installed"] for i in items["items"]), str(items)[:160])
+
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("installed list empty by default", installed.get("items") == [], str(installed))
+
+    # 未知插件 → 400。
+    status, _ = call("POST", f"{base}/workspace/plugins/nope/install", {}, token=admin_token, expect=None)
+    check("unknown plugin install rejected", status == 400, f"status {status}")
+
+    # 安装 dev（内置）→ installed+enabled；幂等重装 no-op。
+    _, r = call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token)
+    check("dev install ok", r.get("installed") is True and r.get("enabled") is True, str(r))
+    _, r2 = call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token)
+    check("dev reinstall idempotent", r2.get("installed") is True and r2.get("enabled") is True, str(r2))
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("installed list has dev", installed.get("items") == ["dev"], str(installed))
+
+    # 内置插件不可卸载（400）。
+    status, _ = call("POST", f"{base}/workspace/plugins/dev/uninstall", {}, token=admin_token, expect=None)
+    check("builtin uninstall rejected", status == 400, f"status {status}")
+
+    # 停用 → installed 列表消失；启用 → 回来。
+    call("POST", f"{base}/workspace/plugins/dev/disable", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("disabled plugin leaves installed list", installed.get("items") == [], str(installed))
+    call("POST", f"{base}/workspace/plugins/dev/enable", {}, token=admin_token)
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("enabled plugin back in installed list", installed.get("items") == ["dev"], str(installed))
+
+    # game：安装 → 卸载（非内置可卸载）→ 未安装列表消失。
+    _, r = call("POST", f"{base}/workspace/plugins/game/install", {}, token=admin_token)
+    check("game install ok", r.get("installed") is True, str(r))
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("installed list has dev+game", installed.get("items") == ["dev", "game"], str(installed))
+    _, r = call("POST", f"{base}/workspace/plugins/game/uninstall", {}, token=admin_token)
+    check("game uninstall ok", r.get("installed") is False, str(r))
+    _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
+    check("game gone after uninstall", installed.get("items") == ["dev"], str(installed))
+
+    # 未安装的 enable/disable → 404。
+    status, _ = call("POST", f"{base}/workspace/plugins/game/enable", {}, token=admin_token, expect=None)
+    check("enable uninstalled rejected", status == 404, f"status {status}")
+
+    # 审计：最近一条 activity 是插件事件（install/uninstall/enable/disable 均写）。
+    last = _last_activity_type(tenant_id, admin_token)
+    check("plugin activity audited",
+          last in ("workspace.plugin_enabled", "workspace.plugin_disabled",
+                   "workspace.plugin_installed", "workspace.plugin_uninstalled"),
+          str(last))
+
+    # 权限门：无 role.manage 的成员 403（product 角色无该权限点）。
+    status, _ = call("POST", f"{base}/workspace/plugins/game/install", {}, token=product_token, expect=None)
+    check("non-admin install rejected", status == 403, f"status {status}")
+
+    # 清理：恢复默认空态（下轮重跑幂等）。dev 不可卸载——启用态保留
+    # （行存在但 enabled=TRUE，与「已安装」语义一致，不破坏下轮断言）。
 
 
 def section_workspace_mobile(tenant_id: str, admin: dict, product_token: str) -> None:
@@ -2022,6 +2229,8 @@ def main() -> int:
         return _summary()
     if only == "workspace":
         section_workspace(tenant_id, admin, product_token)
+        section_workspace_plugins(tenant_id, admin, product_token)
+        section_workspace_game(tenant_id, admin, product_token)
         section_workspace_ssh(tenant_id, admin, product_token)
         section_workspace_mobile(tenant_id, admin, product_token)
         return _summary()
@@ -2150,6 +2359,8 @@ def main() -> int:
     section_integrations(tenant_id, admin, product_token)
     section_prometheus(tenant_id, admin, product_token)
     section_workspace(tenant_id, admin, product_token)
+    section_workbench_plugins(tenant_id, admin, product_token)
+    section_workspace_game(tenant_id, admin, product_token)
     section_workspace_ssh(tenant_id, admin, product_token)
 
     print("\n[monitoring]")

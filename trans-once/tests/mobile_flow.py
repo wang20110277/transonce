@@ -101,6 +101,35 @@ def main() -> int:
     info = wp.detect_project_type(dart_only)
     check("pubspec without flutter dependency is not flutter", info["form"] != "flutter", str(info))
 
+    # --- 工作台插件建议字段（插件化：识别结果 → 建议安装/切换的工作台） ------
+    print("[detect_project_type: workbench suggestion]")
+
+    godot_dir = tmp / "godot-app"
+    godot_dir.mkdir()
+    (godot_dir / "project.godot").write_text("config_version=5\n", encoding="utf-8")
+    info = wp.detect_project_type(godot_dir)
+    check("godot detected", info["form"] == "godot", str(info))
+    check("godot suggests game workbench", info["workbench"] == "game", str(info))
+
+    unity_dir = tmp / "unity-app"
+    unity_dir.mkdir()
+    (unity_dir / "ProjectSettings").mkdir()
+    (unity_dir / "ProjectSettings" / "ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.10f1\n", encoding="utf-8")
+    info = wp.detect_project_type(unity_dir)
+    check("unity detected", info["form"] == "unity", str(info))
+    check("unity suggests game workbench", info["workbench"] == "game", str(info))
+
+    unreal_dir = tmp / "unreal-app"
+    unreal_dir.mkdir()
+    (unreal_dir / "Demo.uproject").write_text("{}", encoding="utf-8")
+    info = wp.detect_project_type(unreal_dir)
+    check("unreal detected", info["form"] == "unreal", str(info))
+    check("unreal suggests game workbench", info["workbench"] == "game", str(info))
+
+    for label, d in (("flutter", flutter_dir), ("android", android_dir), ("ios", ios_dir), ("rn", rn_dir), ("web", web_dir), ("empty", empty_dir)):
+        info = wp.detect_project_type(d)
+        check(f"{label} suggests dev workbench", info.get("workbench") == "dev", str(info))
+
     # --- 设备解析纯函数 -----------------------------------------------------
     print("[device parsing: flutter --machine and adb -l]")
 
