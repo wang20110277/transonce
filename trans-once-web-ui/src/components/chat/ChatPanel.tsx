@@ -1,6 +1,6 @@
 // 对话面板——消息流 + 输入区（自 GlobalAIChat 抽取）。
 // 浮动对话与本地工作台中栏共用；状态全部来自 useChatSession 实例（session prop）。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, Send, Sparkles, Loader2, Paperclip, CheckCircle2, Square, ClipboardList, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -19,11 +19,14 @@ export function ChatPanel({
   session,
   className,
   onActionResult,
+  inputToolbar,
 }: {
   session: ChatSession;
   className?: string;
   /** 收到新的带动作结果的 assistant 消息时回调（本地工作台用于联动右栏预览）。 */
   onActionResult?: (result: { kind: string } & Record<string, unknown>) => void;
+  /** 输入区上方工具条（如工作目录选择）——宿主自定内容，浮动对话不传则不渲染。 */
+  inputToolbar?: ReactNode;
 }) {
   const {
     messages, input, setInput, loading, context, setContext, error,
@@ -193,7 +196,9 @@ export function ChatPanel({
         </div>
       </ScrollArea>
 
-      <div className="p-3 border-t shrink-0">
+      {inputToolbar}
+      {/* 输入行：py-1.5 + h-9 输入框（border-box 含边框）= 48px，与左栏个人信息区等高 */}
+      <div className="px-3 py-1.5 border-t shrink-0">
         <div className="flex items-end gap-2">
           <textarea
             value={input}
@@ -203,7 +208,7 @@ export function ChatPanel({
             }}
             rows={1}
             placeholder="描述目标，或输入“帮我跑一遍全流程”…"
-            className="flex-1 resize-none rounded-xl border bg-background px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring max-h-28"
+            className="flex-1 resize-none rounded-xl border bg-background px-3 py-1.5 text-sm outline-none focus:ring-1 focus:ring-ring max-h-28 h-9"
           />
           {loading && activeId ? (
             <Button

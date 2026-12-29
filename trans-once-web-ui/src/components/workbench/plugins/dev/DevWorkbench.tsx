@@ -98,7 +98,7 @@ function DevWorkbenchComponent({ ctx }: { ctx: WorkbenchContext }) {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <div className="h-14 px-4 flex items-center gap-3 border-b shrink-0">
+      <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
         {/* 工作台形态切换（Web/Android/iOS）：按项目识别自动 + 手动覆盖 */}
         <FormSwitcher tid={tid} root={workdir} form={form} onChange={setForm} />
         <div className="flex-1" />
@@ -143,7 +143,7 @@ function DevWorkbenchComponent({ ctx }: { ctx: WorkbenchContext }) {
           </div>
         ) : (
         <div className="w-[260px] shrink-0 border-r flex flex-col">
-          <div className="flex border-b shrink-0">
+          <div className="h-9 flex border-b shrink-0">
             <button
               onClick={() => setSidePanel("files")}
               title="文件管理器"

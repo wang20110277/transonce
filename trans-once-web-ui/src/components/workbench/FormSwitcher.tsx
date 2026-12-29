@@ -75,9 +75,9 @@ export function FormSwitcher({
             key={f.id}
             onClick={() => pick(f.id)}
             title={f.title + (detected === f.id && manual ? "（已按项目识别可自动切换）" : "")}
-            className={`flex items-center gap-1 rounded-md px-2 py-1 transition-colors ${form === f.id ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${form === f.id ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
           >
-            <Icon className="w-3.5 h-3.5" /> {f.label}
+            <Icon className="w-3 h-3" /> {f.label}
           </button>
         );
       })}

@@ -181,7 +181,7 @@ export function SshHostListPanel({ tid, onLogin }: {
 
   return (
     <div className="h-full min-h-0 flex flex-col">
-      <div className="flex items-center gap-2 px-3 py-2 border-b text-[11px] text-muted-foreground shrink-0">
+      <div className="h-9 flex items-center gap-2 px-3 border-b text-[11px] text-muted-foreground shrink-0">
         <Server className="w-3.5 h-3.5 text-emerald-500/80" />
         <span className="font-medium text-foreground">SSH 主机</span>
         <span className="text-muted-foreground/70">· {envs.length}</span>

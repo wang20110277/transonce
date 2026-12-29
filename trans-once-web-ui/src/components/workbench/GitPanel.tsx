@@ -392,7 +392,7 @@ export function GitPanel({
   return (
     <div className="h-full flex flex-col bg-card">
       {/* 标题栏 */}
-      <div className="px-3 py-2 border-b flex items-center gap-1.5 shrink-0">
+      <div className="h-9 px-3 flex items-center gap-1.5 border-b shrink-0">
         <GitBranch className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
         {isRepo ? (
           <div className="relative min-w-0 flex-1">
@@ -504,7 +504,7 @@ export function GitPanel({
       {/* === 文件历史视图（最高优先级）：目标文件的提交列表 + 两两比较 === */}
       {fileHistory && (
         <div className="flex-1 min-h-0 flex flex-col">
-          <div className="px-3 py-2 border-b flex items-center gap-1.5 shrink-0">
+          <div className="h-9 px-3 flex items-center gap-1.5 border-b shrink-0">
             <button
               className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
               title="返回 Git 面板"

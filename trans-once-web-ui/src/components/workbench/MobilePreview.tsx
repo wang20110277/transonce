@@ -231,7 +231,7 @@ export function MobilePreview({
   return (
     <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
       {/* 工具行：状态 + 预览目标（一次选择）+ 运行/停止 */}
-      <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0 flex-wrap">
+      <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0 flex-wrap">
         {running ? <Play className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : pending ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Smartphone className="w-3.5 h-3.5 text-muted-foreground shrink-0" />}
         <p className="text-xs font-medium truncate flex-1 min-w-[80px]" title={root ?? ""}>
           {running

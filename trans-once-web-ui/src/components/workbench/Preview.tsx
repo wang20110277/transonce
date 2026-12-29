@@ -145,7 +145,7 @@ export function Preview({
 
   return (
     <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
-      <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0">
+      <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
         {running ? <Play className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : <Eye className="w-3.5 h-3.5 text-muted-foreground shrink-0" />}
         <p className="text-xs font-medium truncate flex-1" title={url ?? path ?? "运行"}>
           {running ? `http://127.0.0.1:${dev.port}` : path ?? "运行项目"}

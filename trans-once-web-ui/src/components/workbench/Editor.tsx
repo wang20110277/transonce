@@ -54,7 +54,7 @@ export function Editor({ tid, path, onClose, root, reloadKey = 0, hidden = false
 
   return (
     <div hidden={hidden} className="flex-1 min-w-0 flex flex-col">
-      <div className="px-3 py-2 border-b flex items-center gap-2 shrink-0">
+      <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
         <FileCode2 className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
         <p className="text-xs font-medium truncate flex-1" title={path}>{path}</p>
         {dirty && !truncated && <span className="text-[10px] text-amber-600 shrink-0">未保存</span>}

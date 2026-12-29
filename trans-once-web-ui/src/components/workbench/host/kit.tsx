@@ -20,7 +20,7 @@ export function TabButton({
     <button
       onClick={onClick}
       title={title}
-      className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+      className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
     >
       {icon} {label}
     </button>

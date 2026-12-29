@@ -295,7 +295,7 @@ export function FileTree({
 
   return (
     <div className="h-full flex flex-col bg-card">
-      <div className="px-3 py-2 border-b flex items-center gap-1.5 shrink-0">
+      <div className="h-9 px-3 flex items-center gap-1.5 border-b shrink-0">
         <Files className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
         <span className="text-[11px] font-medium text-muted-foreground">资源管理器</span>
         <div className="flex-1" />

@@ -72,7 +72,7 @@ export function DiffView({
   return (
     <div hidden={hidden} className="flex-1 min-w-0 flex flex-col bg-card">
       {/* 头部：标题 + 提交 + 增删统计 + 返回 */}
-      <div className="h-12 px-4 flex items-center gap-2.5 border-b shrink-0">
+      <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
         <Button variant="ghost" size="icon" className="h-7 w-7" title="返回编辑（ESC）" onClick={onBack}>
           <ArrowLeft className="w-3.5 h-3.5" />
         </Button>

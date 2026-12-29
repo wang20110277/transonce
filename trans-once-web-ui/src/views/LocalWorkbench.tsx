@@ -204,16 +204,11 @@ export function LocalWorkbench({
       {/* 左栏：菜单 + 对话历史（永久层，可折叠——收起后对话区与工作台占满窗口） */}
       {!sidebarCollapsed && (
       <aside className="w-[264px] bg-card border-r flex flex-col shrink-0">
-        <div className="h-16 px-5 flex items-center gap-2.5 border-b shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-primary text-primary-foreground flex items-center justify-center shadow-lg shadow-primary/20">
-            <Rocket className="w-4.5 h-4.5" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="font-bold tracking-tight leading-tight">本地工作台</p>
-            <p className="text-[10px] text-muted-foreground truncate">{tenant.tenant.name} · 本地开发模式</p>
-          </div>
-          <Button variant="ghost" size="icon" className="h-8 w-8" title="收起菜单栏（对话区与工作台占满窗口）" onClick={collapseSidebar}>
-            <PanelLeftClose className="w-4 h-4" />
+        <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
+          <Rocket className="w-3.5 h-3.5 text-primary shrink-0" />
+          <p className="text-[13px] font-bold tracking-tight truncate flex-1">本地工作台</p>
+          <Button variant="ghost" size="icon" className="h-7 w-7" title="收起菜单栏（对话区与工作台占满窗口）" onClick={collapseSidebar}>
+            <PanelLeftClose className="w-3.5 h-3.5" />
           </Button>
         </div>
 
@@ -377,50 +372,42 @@ export function LocalWorkbench({
         </div>
       ) : (
       <section className={`${pluginCollapsed || pluginEmpty ? "flex-1 min-w-[480px]" : "w-[420px] shrink-0"} border-r bg-card flex flex-col`}>
-        <div className="h-16 px-4 flex items-center gap-2 border-b shrink-0">
-          <div className="w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center shrink-0">
-            <MessageSquare className="w-4 h-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold truncate">
-              {agent?.name ?? "智能体"}
-              {activeProject && <span className="text-muted-foreground font-normal"> · {activeProject.name}</span>}
-            </p>
-            <p className="text-[10px] text-muted-foreground truncate">
-              {activeProject ? `${activeProject.name} · 项目对话` : "以你的权限工作 · 产出直接落在右侧工作区"}
-            </p>
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 text-[11px] text-muted-foreground"
-            title="选择对话的工作目录（右栏工作台与 Agent 产出的根）"
-            onClick={() => setDirPicker({ open: true, current: workdir })}
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span className="max-w-[110px] truncate">{workdir ? workdir : "选目录"}</span>
-          </Button>
+        <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
+          <MessageSquare className="w-3.5 h-3.5 text-primary shrink-0" />
+          <p className="text-[13px] font-semibold truncate flex-1">{agent?.name ?? "智能体"}</p>
           <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠对话区（工作台占满窗口）" onClick={collapseChat}>
-            <PanelLeftClose className="w-4 h-4" />
+            <PanelLeftClose className="w-3.5 h-3.5" />
           </Button>
         </div>
-        {workdir && (
-          <div className="px-4 py-1.5 border-b bg-muted/30 flex items-center gap-1.5 shrink-0" title={`工作目录 ${workdir}`}>
-            <FolderOpen className="w-3 h-3 text-sky-500 shrink-0" />
-            <span className="text-[10px] text-muted-foreground truncate flex-1">{workdir}/</span>
-            <button
-              className="text-[10px] text-muted-foreground hover:text-foreground shrink-0"
-              title="清除工作目录（回到工作区根）"
-              onClick={() => void setWorkdir("")}
-            >
-              ✕
-            </button>
-          </div>
-        )}
         <ChatPanel
           session={session}
           className="flex-1 min-h-0"
           onActionResult={handleActionResult}
+          inputToolbar={
+            /* 工作目录条：贴在输入框上方，只显目录名（全路径在 title 提示）。
+               与左栏个人信息区同高（36px），底部对齐。 */
+            <div className="h-9 px-3 border-t bg-muted/30 flex items-center gap-1.5 shrink-0" title={workdir ? `工作目录 ${workdir}` : "选择对话的工作目录（右栏工作台与 Agent 产出的根）"}>
+              <button
+                className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                title="选择对话的工作目录（右栏工作台与 Agent 产出的根）"
+                onClick={() => setDirPicker({ open: true, current: workdir })}
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                <span className="text-[11px] text-muted-foreground truncate">
+                  {workdir ? workdir.split("/").filter(Boolean).pop() : "选择工作目录"}
+                </span>
+              </button>
+              {workdir && (
+                <button
+                  className="w-5 h-5 rounded flex items-center justify-center text-muted-foreground/60 hover:text-foreground shrink-0"
+                  title="清除工作目录（回到工作区根）"
+                  onClick={() => void setWorkdir("")}
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          }
         />
       </section>
       )}

@@ -27,8 +27,8 @@ export function WorkbenchSwitcher({
     if (!current) return null;
     return (
       <div className="flex items-center gap-2 min-w-0">
-        <current.icon className="w-4 h-4 text-muted-foreground shrink-0" />
-        <p className="text-sm font-semibold truncate">{current.label}</p>
+        <current.icon className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+        <p className="text-[13px] font-semibold truncate">{current.label}</p>
       </div>
     );
   }
@@ -39,9 +39,9 @@ export function WorkbenchSwitcher({
           key={p.id}
           onClick={() => onSwitch(p.id)}
           title={p.description}
-          className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors whitespace-nowrap ${p.id === activeId ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+          className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${p.id === activeId ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
         >
-          <p.icon className="w-3.5 h-3.5" /> {p.label}
+          <p.icon className="w-3 h-3" /> {p.label}
         </button>
       ))}
     </div>

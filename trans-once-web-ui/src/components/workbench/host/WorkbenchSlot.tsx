@@ -172,13 +172,13 @@ export function WorkbenchSlot({
     // 空态自动收窄：插件区固定 360px，宽度让给中栏对话（默认主工作面）。
     <section className={`${isEmpty ? "w-[360px] shrink-0 border-l" : "flex-1 min-w-0"} flex flex-col`}>
       {/* 槽位头部：切换器（已安装）+ 建议提示 + 插件管理入口 + 折叠 */}
-      <div className="h-16 px-4 flex items-center gap-3 border-b shrink-0">
+      <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
         {installedPlugins.length > 0 ? (
           <WorkbenchSwitcher plugins={installedPlugins} activeId={effectiveActiveId} onSwitch={switchTo} />
         ) : (
           <div className="flex items-center gap-2 min-w-0">
-            <Blocks className="w-4 h-4 text-muted-foreground shrink-0" />
-            <p className="text-sm font-semibold truncate">工作台</p>
+            <Blocks className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+            <p className="text-[13px] font-semibold truncate">工作台</p>
           </div>
         )}
         {suggestionPlugin && (
@@ -196,7 +196,7 @@ export function WorkbenchSlot({
         )}
         <div className="flex-1" />
         <Button variant="ghost" size="icon" className="h-7 w-7" title="插件管理（安装/卸载/启停工作台）" onClick={() => setManagerOpen(true)}>
-          <Puzzle className="w-4 h-4" />
+          <Puzzle className="w-3.5 h-3.5" />
         </Button>
         <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠工作台（对话区占满窗口）" onClick={onToggleCollapsed}>
           <PanelLeftCloseIcon />
