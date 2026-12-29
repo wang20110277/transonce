@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Rocket, Bot, Bell, LogOut,
+  Rocket, Bell, LogOut,
   Building2, ChevronDown, Menu, X, Moon, Sun, Sparkles, ArrowLeftRight, ShieldAlert, UserCog, KeyRound, Monitor,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Login } from "./components/Login";
 import { TeamSelect } from "./components/TeamSelect";
 import { TeamManagement } from "./components/TeamManagement";
@@ -165,15 +164,10 @@ export default function App() {
       {mobileOpen && <div className="fixed inset-0 z-40 bg-black/40 lg:hidden" onClick={() => setMobileOpen(false)} />}
 
       <aside className={`fixed inset-y-0 left-0 z-50 w-[264px] bg-card border-r flex flex-col transition-transform lg:translate-x-0 ${mobileOpen ? "translate-x-0" : "-translate-x-full"}`}>
-        <div className="h-16 px-5 flex items-center gap-2.5 border-b shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-primary text-primary-foreground flex items-center justify-center shadow-lg shadow-primary/20">
-            <Rocket className="w-4.5 h-4.5" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="font-bold tracking-tight leading-tight">TransOnce</p>
-            <p className="text-[10px] text-muted-foreground truncate">Agent 研发交付平台</p>
-          </div>
-          <Button variant="ghost" size="icon" className="lg:hidden h-8 w-8" onClick={() => setMobileOpen(false)}><X className="w-4 h-4" /></Button>
+        <div className="h-9 px-3 flex items-center gap-2 border-b shrink-0">
+          <Rocket className="w-3.5 h-3.5 text-primary shrink-0" />
+          <p className="text-[13px] font-bold tracking-tight truncate flex-1">TransOnce</p>
+          <Button variant="ghost" size="icon" className="lg:hidden h-7 w-7" onClick={() => setMobileOpen(false)}><X className="w-3.5 h-3.5" /></Button>
         </div>
 
         <div className="px-3 py-3 border-b shrink-0">
@@ -256,48 +250,38 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-3 border-t shrink-0">
-          <div className="flex items-center gap-2 px-1">
-            <button onClick={() => setProfileOpen(true)} title="个人设置" className="flex items-center gap-2 min-w-0 flex-1 rounded-md px-1 py-0.5 hover:bg-muted/60 transition-colors text-left">
-              <div className="w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center text-xs font-bold shrink-0">
-                {user.name.slice(0, 2).toUpperCase()}
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium truncate">{user.name}</p>
-                <p className="text-[10px] text-muted-foreground truncate">{user.email}</p>
-              </div>
-            </button>
-            <Button variant="ghost" size="icon" className="h-7 w-7" title="个人设置" onClick={() => setProfileOpen(true)}><UserCog className="w-3.5 h-3.5" /></Button>
-            {user.isSuperAdmin && (
-              <Button variant="ghost" size="icon" className="h-7 w-7" title="平台登录设置" onClick={() => setPlatformOpen(true)}><KeyRound className="w-3.5 h-3.5" /></Button>
-            )}
-            <Button variant="ghost" size="icon" className="h-7 w-7" title="退出登录" onClick={logout}><LogOut className="w-3.5 h-3.5" /></Button>
-          </div>
+        {/* 个人信息区：与本地工作台同构——border-t + py-2 + 32px 头像 = 48px */}
+        <div className="border-t px-3 py-2 flex items-center gap-2 shrink-0">
+          <button onClick={() => setProfileOpen(true)} title="个人设置" className="flex items-center gap-2 min-w-0 flex-1 rounded-md hover:bg-muted/60 transition-colors text-left">
+            <div className="w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center text-xs font-bold shrink-0">
+              {user.name.slice(0, 2).toUpperCase()}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-medium truncate">{user.name}</p>
+              <p className="text-[10px] text-muted-foreground truncate">{user.email}</p>
+            </div>
+          </button>
+          <Button variant="ghost" size="icon" className="h-7 w-7" title="个人设置" onClick={() => setProfileOpen(true)}><UserCog className="w-3.5 h-3.5" /></Button>
+          {user.isSuperAdmin && (
+            <Button variant="ghost" size="icon" className="h-7 w-7" title="平台登录设置" onClick={() => setPlatformOpen(true)}><KeyRound className="w-3.5 h-3.5" /></Button>
+          )}
+          <Button variant="ghost" size="icon" className="h-7 w-7" title="退出登录" onClick={logout}><LogOut className="w-3.5 h-3.5" /></Button>
         </div>
       </aside>
 
       <div className="lg:pl-[264px] flex flex-col min-h-screen">
-        <header className="sticky top-0 z-30 h-16 bg-background/80 backdrop-blur border-b px-4 sm:px-6 flex items-center gap-3">
-          <Button variant="ghost" size="icon" className="lg:hidden h-9 w-9" onClick={() => setMobileOpen(true)}><Menu className="w-5 h-5" /></Button>
-          <div className="min-w-0">
-            <h1 className="text-base font-semibold truncate">{TITLES[view]}</h1>
-            <p className="text-[10px] text-muted-foreground truncate">{tenant.tenant.name} · {tenant.role?.name ?? "成员"} · 最近加载 {formatDate(new Date().toISOString())}</p>
-          </div>
+        <header className="sticky top-0 z-30 h-9 bg-background/80 backdrop-blur border-b px-4 sm:px-6 flex items-center gap-3">
+          <Button variant="ghost" size="icon" className="lg:hidden h-7 w-7" onClick={() => setMobileOpen(true)}><Menu className="w-4 h-4" /></Button>
+          <h1 className="text-[13px] font-semibold truncate">{TITLES[view]}</h1>
           <div className="flex-1" />
           {openAlerts > 0 && (
             <Button variant="ghost" size="sm" className="hidden sm:flex text-rose-600" onClick={() => setView("alerts")}>
               <Bell className="w-4 h-4 mr-1" /> {openAlerts} 条告警
             </Button>
           )}
-          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setDark((d) => !d)} title="切换主题">
-            {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setDark((d) => !d)} title="切换主题">
+            {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
           </Button>
-          <Button variant="outline" size="sm" className="hidden md:flex" onClick={() => switchTenant(memberships[(memberships.findIndex((m) => m.tenant.id === tenant.tenant.id) + 1) % memberships.length]?.tenant.id ?? tenant.tenant.id)} disabled={memberships.length < 2}>
-            <ArrowLeftRight className="w-3.5 h-3.5 mr-1.5" /> 切换团队
-          </Button>
-          <div className="hidden lg:flex items-center gap-1.5">
-            {detail?.myAgent && <Badge variant="secondary" className="text-[10px] font-normal"><Bot className="w-3 h-3 mr-1" />{detail.myAgent.name}</Badge>}
-          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1500px] w-full mx-auto">
