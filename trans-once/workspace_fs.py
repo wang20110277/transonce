@@ -203,6 +203,33 @@ def write_file_atomic(root: Path, rel_path: str, content: str) -> dict:
     return {"size": len(payload)}
 
 
+def write_bytes_atomic(root: Path, rel_path: str, payload: bytes) -> int:
+    """二进制原子写：temp sibling + os.replace；失败时目标文件保持原样。
+
+    业务工作台专用（Office/PDF/图片等二进制格式）——write_file_atomic 是
+    UTF-8 文本语义，二进制会损坏。超限/非法路径一律 ValueError。"""
+    target = resolve_in_root(root, rel_path)
+    if target.exists() and target.is_dir():
+        raise ValueError("目标是目录，不能按文件写入")
+    if len(payload) > WRITE_MAX_BYTES:
+        raise ValueError(f"写入内容超过上限 {WRITE_MAX_BYTES // (1024 * 1024)} MiB")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"路径中存在非目录段：{exc}") from exc
+    tmp = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex[:8]}"
+    try:
+        with tmp.open("wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return len(payload)
+
+
 def create_entry(root: Path, parent: str, name: str, is_dir: bool) -> None:
     """在工作区内新建文件或目录；父目录必须已存在，重名冲突拒绝。"""
     assert_single_segment(name)

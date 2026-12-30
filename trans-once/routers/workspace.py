@@ -11,16 +11,18 @@ workspace_fs 消毒锚定，ValueError 统一转 400。
 """
 import asyncio
 import mimetypes
+import threading
 import os
 from pathlib import Path
 from urllib.parse import quote as _urlquote
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 
 import serializers
 import storage
 import workspace_dev
+import workspace_docs
 import workspace_fs
 import workspace_game
 import workspace_git
@@ -950,6 +952,175 @@ def game_asset(
     return Response(content=target.read_bytes(), media_type=mime)
 
 
+# --- 业务工作台（business）——通用二进制文件读写 ---------------------------
+#
+# /workspace/file 是 UTF-8 文本语义（decode replace），Office/PDF/图片等
+# 二进制格式必须走原始字节端点。读带 Range 支持（PDF.js 分页拉取），写走
+# multipart 上传（浏览器无法 JSON 直传二进制），均经 workspace_fs 消毒。
+
+RAW_READ_MAX_BYTES = 512 * 1024 * 1024  # 单次读上限 512 MiB（防内存爆）
+RAW_WRITE_MAX_BYTES = 512 * 1024 * 1024  # 单次写上限 512 MiB
+
+
+@router.get("/workspace/raw")
+def read_raw_file(
+    tenant_id: str,
+    path: str = Query(...),
+    root: str | None = Query(default=None, alias="root"),
+    download: bool = Query(default=False),
+    request: Request = None,
+    user: dict = Depends(get_current_user),
+):
+    """任意文件原始字节（业务工作台预览/下载）。Range 请求回 206 分段
+    （PDF.js 按需拉页），无 Range 回全量；download=1 时附下载头。"""
+    load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, user, root)
+    try:
+        target = workspace_fs.resolve_in_root(base, path)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    if not target.is_file():
+        raise HTTPException(404, "文件不存在")
+    size = target.stat().st_size
+    mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    headers = {"Accept-Ranges": "bytes", "X-File-Size": str(size)}
+    if download:
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{_q(target.name)}"
+
+    range_value = request.headers.get("range") if request is not None else None
+    if range_value:
+        # 单段 Range（bytes=start-end）：PDF.js/视频拖动都只用单段，多段不支持。
+        try:
+            unit, _, spec = range_value.partition("=")
+            if unit.strip().lower() != "bytes":
+                raise ValueError
+            start_s, _, end_s = spec.strip().partition("-")
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else size - 1
+            if start < 0 or end < start or start >= size:
+                raise ValueError
+            end = min(end, size - 1)
+        except ValueError:
+            raise HTTPException(416, "Range 不合法")
+        length = end - start + 1
+        if length > RAW_READ_MAX_BYTES:
+            raise HTTPException(413, "Range 超过单次读上限")
+        with target.open("rb") as f:
+            f.seek(start)
+            data = f.read(length)
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return Response(content=data, media_type=mime, status_code=206, headers=headers)
+
+    if size > RAW_READ_MAX_BYTES:
+        raise HTTPException(413, f"文件超过单次读上限 {RAW_READ_MAX_BYTES // (1024 * 1024)} MiB")
+    return Response(content=target.read_bytes(), media_type=mime, headers=headers)
+
+
+@router.post("/workspace/raw")
+def write_raw_file(
+    tenant_id: str,
+    path: str = Form(...),
+    file: UploadFile = File(...),
+    root: str | None = Form(default=None),
+    user: dict = Depends(get_current_user),
+):
+    """二进制文件写入（multipart 上传；图片编辑回写/Office 保存/上传新文件）。
+    原子写：temp sibling + os.replace，失败时目标保持原样。"""
+    ctx = load_tenant_context(user, tenant_id)
+    base = _resolve_root(tenant_id, user, root)
+    payload = file.file.read()
+    if len(payload) > RAW_WRITE_MAX_BYTES:
+        raise HTTPException(413, f"文件超过写入上限 {RAW_WRITE_MAX_BYTES // (1024 * 1024)} MiB")
+    try:
+        size = workspace_fs.write_bytes_atomic(base, path, payload)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.raw_written", {"path": path, "size": size})
+    return {"path": path, "size": size}
+
+
+# --- 业务工作台文档（Word/Excel/PPT 结构化读写 + PDF 页渲染） ----------------
+
+def _doc_target(tenant_id: str, user: dict, path: str, root: str | None) -> tuple[Path, Path]:
+    """解析 (工作区根, 目标文件)；路径越界 / 文件不存在统一转 4xx。"""
+    base = _resolve_root(tenant_id, user, root)
+    try:
+        target = workspace_fs.resolve_in_root(base, path)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    if not target.is_file():
+        raise HTTPException(404, "文件不存在")
+    return base, target
+
+
+_doc_write_lock = threading.Lock()
+
+
+def _doc_version(target: Path) -> str:
+    st = target.stat()
+    return f'{st.st_ino}:{st.st_mtime_ns}:{st.st_size}'
+
+
+@router.get("/workspace/doc/read")
+def read_doc(
+    tenant_id: str,
+    path: str = Query(...),
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """Word/Excel/PPT 结构化内容 / PDF 元信息（业务工作台在线查看）。"""
+    load_tenant_context(user, tenant_id)
+    _, target = _doc_target(tenant_id, user, path, root)
+    try:
+        return {'version': _doc_version(target), **workspace_docs.read_document(target)}
+    except ValueError as exc:
+        raise _bad_request(exc)
+
+
+@router.post("/workspace/doc/save")
+def save_doc(tenant_id: str, body: dict = Body(...), user: dict = Depends(get_current_user)):
+    """把结构化编辑结果写回原文档（保留既有样式/格式，原子写）。"""
+    path = body.get('path')
+    payload = body.get("payload")
+    root = (body.get("root") or "").strip() or None
+    if not isinstance(path, str) or not path or not isinstance(payload, dict):
+        raise HTTPException(400, "path 与 payload 为必填")
+    ctx = load_tenant_context(user, tenant_id)
+    base, target = _doc_target(tenant_id, ctx.user, path, root)
+    try:
+        version = payload.get('version')
+        if version != _doc_version(target):
+            raise HTTPException(409, '磁盘文件已变化，请复制修改内容后重新打开')
+        data = workspace_docs.save_document(target, payload)
+        with _doc_write_lock:
+            if version != _doc_version(target):
+                raise HTTPException(409, '保存时文件已变化，未覆盖磁盘内容')
+            size = workspace_fs.write_bytes_atomic(base, path, data)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    log_activity(ctx, "workspace.doc_saved", {"path": path, "size": size})
+    return {"ok": True, "path": path, "size": size}
+
+
+@router.get("/workspace/doc/pdf-page")
+def pdf_page(
+    tenant_id: str,
+    path: str = Query(...),
+    page: int = Query(default=1),
+    width: int = Query(default=1200),
+    root: str | None = Query(default=None, alias="root"),
+    user: dict = Depends(get_current_user),
+):
+    """PDF 单页渲染 PNG（1 基页码；按需拉页，不整本载入前端）。"""
+    load_tenant_context(user, tenant_id)
+    _, target = _doc_target(tenant_id, user, path, root)
+    try:
+        data = workspace_docs.render_pdf_page(target, page, width)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 # --- 终端（本地工作台「终端」页签——PTY 会话 + 帧式长轮询） --------------------
 #
 # 模型参考 dsh-better-sidebar 的宿主终端服务：进程生命周期归后端，前端视图
@@ -1551,9 +1722,13 @@ async def ssh_session_close(
 # 在插件管理按需安装。个人激活态（上次用的工作台）另存 localStorage。
 
 # 编译期注册表白名单（与前端 src/components/workbench/host/registry.ts 对齐）。
-WORKBENCH_PLUGIN_IDS = {"dev", "game", "video"}
-# 内置插件：安装后不可卸载（API 400），只能停用——防止误删唯一基础工作台。
-WORKBENCH_BUILTIN_PLUGIN_IDS = {"dev"}
+# game 已升级为 business（业务工作台，0017 迁移改存量安装行）；game 端点
+# 保留但不再进白名单——存量租户安装态自动迁移，前端渲染业务工作台。
+# 展示顺序（插件管理列表/切换器）：business 在 dev 前（业务工作台是主入口）。
+WORKBENCH_PLUGIN_IDS = {"dev", "business", "video"}
+WORKBENCH_PLUGIN_ORDER = ["business", "dev", "video"]
+# 内置插件：安装后不可卸载（API 400），只能停用——防止误删基础工作台。
+WORKBENCH_BUILTIN_PLUGIN_IDS = {"dev", "business"}
 
 
 def _plugin_row(tenant_id: str, plugin_id: str) -> dict | None:
@@ -1574,7 +1749,7 @@ def plugins_list(tenant_id: str, user: dict = Depends(get_current_user)):
         )
     }
     items = []
-    for pid in sorted(WORKBENCH_PLUGIN_IDS):
+    for pid in WORKBENCH_PLUGIN_ORDER:
         row = rows.get(pid)
         items.append({
             "pluginId": pid,
@@ -1589,14 +1764,17 @@ def plugins_list(tenant_id: str, user: dict = Depends(get_current_user)):
 
 @router.get("/workspace/plugins/installed")
 def plugins_installed(tenant_id: str, user: dict = Depends(get_current_user)):
-    """轻量端点：已安装且启用的 plugin_id 列表（Studio 区启动时拉）。"""
+    """轻量端点：已安装且启用的 plugin_id 列表（Studio 区启动时拉）。
+
+    按 WORKBENCH_PLUGIN_ORDER 排序（business 在 dev 前）——installed_at
+    顺序受安装时间影响（迁移补装/手动安装先后不定），不作为展示顺序。"""
     load_tenant_context(user, tenant_id)
     rows = fetch_all(
-        "SELECT plugin_id FROM workbench_plugins "
-        "WHERE tenant_id = %s AND enabled ORDER BY installed_at",
+        "SELECT plugin_id FROM workbench_plugins WHERE tenant_id = %s AND enabled",
         (tenant_id,),
     )
-    return {"items": [r["plugin_id"] for r in rows if r["plugin_id"] in WORKBENCH_PLUGIN_IDS]}
+    enabled = {r["plugin_id"] for r in rows if r["plugin_id"] in WORKBENCH_PLUGIN_IDS}
+    return {"items": [pid for pid in WORKBENCH_PLUGIN_ORDER if pid in enabled]}
 
 
 @router.post("/workspace/plugins/{plugin_id}/install")
@@ -1612,7 +1790,16 @@ def plugin_install(tenant_id: str, plugin_id: str, user: dict = Depends(get_curr
             (tenant_id, plugin_id, user["id"]),
         )
         log_activity(ctx, "workspace.plugin_installed", {"pluginId": plugin_id})
-    # 幂等：已装则 no-op 返回现状（停用过的装回 = 只返回，不翻转 enabled）。
+    elif not row["enabled"]:
+        # 停用过的「装回」= 重新启用（安装语义 = 确保已装且启用；幂等 no-op
+        # 仅对已启用行成立）。否则测试/前端无法用 install 恢复停用的插件。
+        execute(
+            "UPDATE workbench_plugins SET enabled = TRUE "
+            "WHERE tenant_id = %s AND plugin_id = %s",
+            (tenant_id, plugin_id),
+        )
+        row = {**row, "enabled": True}
+        log_activity(ctx, "workspace.plugin_enabled", {"pluginId": plugin_id, "via": "install"})
     return {"pluginId": plugin_id, "installed": True, "enabled": bool(row["enabled"])}
 
 

@@ -874,3 +874,61 @@ export type SshHostInput = {
   privateKeyPassphrase?: string;
   probe?: boolean;
 };
+
+// --- 业务工作台文档模型（/workspace/doc/read 返回） ---------------------------
+
+export type DocParagraphRun = { text: string; bold?: boolean; italic?: boolean; underline?: boolean };
+
+export type DocWordParagraph = {
+  type: "paragraph";
+  index: number;
+  style: string;
+  heading: number | null;
+  text: string;
+  runs: DocParagraphRun[];
+  list?: "bullet" | "numbered";
+  align?: string;
+  images?: string[];
+};
+
+export type DocWordTable = { type: "table"; index: number; rows: string[][] };
+export type DocWordBlock = DocWordParagraph | DocWordTable;
+export type DocWordModel = { blocks: DocWordBlock[]; paragraphCount: number; tableCount: number };
+
+export type DocExcelCell = { v: string; f?: string } | null;
+export type DocExcelMerge = { r1: number; c1: number; r2: number; c2: number };
+export type DocExcelSheet = {
+  name: string;
+  rows: DocExcelCell[][];
+  rowCount: number;
+  colCount: number;
+  truncated: boolean;
+  merges: DocExcelMerge[];
+};
+export type DocExcelModel = { sheets: DocExcelSheet[]; maxRows: number; maxCols: number };
+
+export type DocPptRun = { text: string; bold?: boolean; italic?: boolean; size?: number; color?: string };
+export type DocPptParagraph = { text: string; runs: DocPptRun[]; level?: number; align?: string; size?: number };
+export type DocPptShape = {
+  index: number;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fill?: string;
+  kind: "text" | "image" | "table" | "other";
+  paragraphs?: DocPptParagraph[];
+  rows?: string[][];
+  src?: string;
+};
+export type DocPptSlide = { index: number; shapes: DocPptShape[] };
+export type DocPptModel = { width: number; height: number; slides: DocPptSlide[] };
+
+export type DocPdfModel = { pages: number; title: string; encrypted: boolean };
+
+export type DocReadResponse =
+  | { kind: "word"; doc: DocWordModel }
+  | { kind: "excel"; doc: DocExcelModel }
+  | { kind: "ppt"; doc: DocPptModel }
+  | { kind: "pdf"; doc: DocPdfModel };

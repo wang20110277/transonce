@@ -30,7 +30,9 @@ FLUTTER_DEVICES_TIMEOUT_SECONDS = 3.0
 FORM_TO_STUDIO_FORM = {"web": "web", "rn": "web", "flutter": "android", "android": "android", "ios": "ios"}
 
 # form → 工作台插件建议（安装制下只作「建议安装/切换」提示，不强制）。
-# web/flutter/android/ios/rn 都归 dev（开发工作台）；游戏引擎目录归 game。
+# web/flutter/android/ios/rn 都归 dev（开发工作台）；游戏引擎目录归 game
+# ——game 插件已从注册表退役（升级为 business），建议值保留 game 语义但
+# 前端 pluginById 查不到时不弹建议（WorkbenchSlot 已有该容错）。
 FORM_TO_WORKBENCH = {
     "web": "dev", "rn": "dev", "flutter": "dev", "android": "dev", "ios": "dev",
     "godot": "game", "unity": "game", "unreal": "game",

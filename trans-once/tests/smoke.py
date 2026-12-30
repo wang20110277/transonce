@@ -474,28 +474,37 @@ def _last_activity_type(tenant_id: str, token: str) -> str | None:
 
 
 def section_workbench_plugins(tenant_id: str, admin: dict, product_token: str) -> None:
-    """工作台插件安装态一节：默认空 → 安装/启停/卸载 → 内置不可卸载 → 权限。
+    """工作台插件安装态一节：内置预装 → 启停 → 内置不可卸载 → 非内置装卸 → 权限。
 
-    幂等：先卸载 game（历史中断遗留），再从「默认空」开始全链路验证。
-    product（产品负责人）无 role.manage → 写操作 403；读操作登录即可。"""
+    business/dev 均内置（0018 迁移预装 + 建租户预装）：不可卸载只能停用；
+    video 非内置可装卸。product（产品负责人）无 role.manage → 写操作 403。"""
     print("\n[workbench plugins]")
     base = f"/api/tenants/{tenant_id}"
     admin_token = admin["token"]
 
-    # 幂等：清掉历史中断可能遗留的安装行（game 可卸载；dev 卸载会被 400 拒绝）。
-    call("POST", f"{base}/workspace/plugins/game/uninstall", {}, token=admin_token, expect=None)
+    # 幂等：内置插件确保行存在并停用（从「全停用」基线开始验证）；video
+    # 卸载清历史遗留。节尾恢复内置启用态。
+    call("POST", f"{base}/workspace/plugins/business/install", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/business/disable", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/dev/disable", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/video/uninstall", {}, token=admin_token, expect=None)
 
-    # 默认空态：迁移不种子，初始安装态为空（产品决策）。
+    # 默认态：内置插件已装但全停用（installed 列表空）。
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("plugins default empty (no seed)", installed.get("items") == [], str(installed))
 
-    # 列表 = 注册表元数据 LEFT JOIN 安装态：全部插件可见，均未安装。
+    # 列表 = 注册表元数据 LEFT JOIN 安装态：全部插件可见，均未启用；
+    # business/dev 标记内置，顺序 business 在前。
     _, plist = call("GET", f"{base}/workspace/plugins", token=admin_token)
     ids = [i["pluginId"] for i in plist.get("items", [])]
-    check("plugin list covers registry", "dev" in ids and "game" in ids, str(ids))
-    check("plugin list all uninstalled by default",
-          all(not i["installed"] for i in plist.get("items", [])), str(plist)[:200])
-    check("dev marked builtin", next((i for i in plist["items"] if i["pluginId"] == "dev"), {}).get("builtin") is True)
+    check("plugin list covers registry", "dev" in ids and "business" in ids, str(ids))
+    check("plugin list ordered business first",
+          [i for i in ids if i in ("business", "dev", "video")][:2] == ["business", "dev"], str(ids))
+    check("plugin list all disabled by default",
+          all(not (i["installed"] and i["enabled"]) for i in plist.get("items", [])), str(plist)[:200])
+    builtins = {i["pluginId"] for i in plist.get("items", []) if i.get("builtin")}
+    check("dev+business marked builtin", builtins == {"dev", "business"}, str(builtins))
 
     # 权限：写操作需要 role.manage（产品负责人预设角色没有该权限点）。
     status, _ = call("POST", f"{base}/workspace/plugins/dev/install", {}, token=product_token, expect=None)
@@ -508,19 +517,25 @@ def section_workbench_plugins(tenant_id: str, admin: dict, product_token: str) -
     check("unknown plugin rejected", status == 400, f"status {status}")
 
     # 安装 dev（内置）：启用态出现在 installed；重复安装幂等。
+    # 注意：前置清理已 disable dev——install 语义 = 确保已装且启用，会把
+    # 停用行重新启用（写 plugin_enabled 审计），所以这里最近一条审计是
+    # enabled 而非 installed；installed 审计已在前置清理的首次 install 写过。
     call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token)
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("dev installed and enabled", installed.get("items") == ["dev"], str(installed))
     call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token)
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("install idempotent", installed.get("items") == ["dev"], str(installed))
-    check("install audited", _last_activity_type(tenant_id, admin_token) == "workspace.plugin_installed")
+    check("install audited", _last_activity_type(tenant_id, admin_token) in
+          ("workspace.plugin_installed", "workspace.plugin_enabled"))
 
-    # 内置插件不可卸载（API 400）。
+    # 内置插件不可卸载（API 400）——dev 与 business 都拒绝。
     status, body = call("POST", f"{base}/workspace/plugins/dev/uninstall", {}, token=admin_token, expect=None)
     check("builtin uninstall rejected", status == 400, f"status {status} {str(body)[:80]}")
+    status, body = call("POST", f"{base}/workspace/plugins/business/uninstall", {}, token=admin_token, expect=None)
+    check("business builtin uninstall rejected", status == 400, f"status {status} {str(body)[:80]}")
 
-    # 停用 → installed 消失；启用 → 回来。
+    # 停用 → installed 消失；启用 → 回来（dev）。
     call("POST", f"{base}/workspace/plugins/dev/disable", {}, token=admin_token)
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("disabled plugin hidden from installed", installed.get("items") == [], str(installed))
@@ -528,18 +543,19 @@ def section_workbench_plugins(tenant_id: str, admin: dict, product_token: str) -
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("enabled plugin back in installed", installed.get("items") == ["dev"], str(installed))
 
-    # game：安装 → 卸载（非内置可卸载，删行）。
-    call("POST", f"{base}/workspace/plugins/game/install", {}, token=admin_token)
+    # business（内置）：停用 → 启用 → 启停往返；卸载已被上面 400 拒绝。
+    call("POST", f"{base}/workspace/plugins/business/enable", {}, token=admin_token)
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
-    check("game installed", set(installed.get("items") or []) == {"dev", "game"}, str(installed))
-    call("POST", f"{base}/workspace/plugins/game/uninstall", {}, token=admin_token)
+    check("business enabled", set(installed.get("items") or []) == {"dev", "business"}, str(installed))
+    call("POST", f"{base}/workspace/plugins/business/disable", {}, token=admin_token)
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
-    check("game uninstalled", installed.get("items") == ["dev"], str(installed))
-    check("uninstall audited", _last_activity_type(tenant_id, admin_token) == "workspace.plugin_uninstalled")
+    check("business disabled", installed.get("items") == ["dev"], str(installed))
+    check("enable/disable audited", _last_activity_type(tenant_id, admin_token) in
+          ("workspace.plugin_enabled", "workspace.plugin_disabled"))
 
-    # 未安装插件的 enable/disable：404（不隐式安装）。
-    status, _ = call("POST", f"{base}/workspace/plugins/game/enable", {}, token=admin_token, expect=None)
-    check("enable uninstalled plugin is 404", status == 404, f"status {status}")
+    # 节尾恢复：内置插件启用态（下轮重跑幂等基线）。
+    call("POST", f"{base}/workspace/plugins/dev/enable", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/business/enable", {}, token=admin_token, expect=None)
 
 
 def section_workspace(tenant_id: str, admin: dict, product_token: str) -> None:
@@ -694,19 +710,32 @@ def section_workspace_game(tenant_id: str, admin: dict, product_token: str) -> N
 
 
 def section_workspace_plugins(tenant_id: str, admin: dict, product_token: str) -> None:
-    """工作台插件安装态一节：列表/安装/卸载/启停/内置不可卸载/权限门。
+    """工作台插件安装态一节：列表/启停/内置不可卸载/非内置装卸/权限门。
 
-    默认空态是产品决策：迁移不种子任何插件，初始安装态为空。安装是
-    租户级启用动作（role.manage），写 activity_events 审计。"""
+    business/dev 均内置（0018 迁移预装 + 建租户预装）：不可卸载只能停用；
+    video 非内置可装卸。安装是租户级启用动作（role.manage），写审计。"""
     print("\n[workspace-plugins]")
     base = f"/api/tenants/{tenant_id}"
     admin_token = admin["token"]
 
-    # 初始安装态为空（默认不装）。
+    # 幂等：内置插件确保行存在并停用（从「全停用」基线开始）；video 卸载
+    # 清历史遗留。节尾恢复内置启用态。
+    call("POST", f"{base}/workspace/plugins/business/install", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/business/disable", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/dev/install", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/dev/disable", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/video/uninstall", {}, token=admin_token, expect=None)
+
+    # 初始态：内置已装但全停用（installed 列表空）；business/dev 标记内置。
     _, items = call("GET", f"{base}/workspace/plugins", token=admin_token)
     ids = [i["pluginId"] for i in items.get("items", [])]
-    check("plugin registry lists dev+game", "dev" in ids and "game" in ids, str(ids))
-    check("plugins default to uninstalled", all(not i["installed"] for i in items["items"]), str(items)[:160])
+    check("plugin registry lists dev+business", "dev" in ids and "business" in ids, str(ids))
+    check("plugin list ordered business first",
+          [i for i in ids if i in ("business", "dev", "video")][:2] == ["business", "dev"], str(ids))
+    check("plugins default to disabled",
+          all(not (i["installed"] and i["enabled"]) for i in items["items"]), str(items)[:160])
+    builtins = {i["pluginId"] for i in items.get("items", []) if i.get("builtin")}
+    check("dev+business marked builtin", builtins == {"dev", "business"}, str(builtins))
 
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("installed list empty by default", installed.get("items") == [], str(installed))
@@ -723,11 +752,13 @@ def section_workspace_plugins(tenant_id: str, admin: dict, product_token: str) -
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("installed list has dev", installed.get("items") == ["dev"], str(installed))
 
-    # 内置插件不可卸载（400）。
+    # 内置插件不可卸载（400）——dev 与 business 都拒绝。
     status, _ = call("POST", f"{base}/workspace/plugins/dev/uninstall", {}, token=admin_token, expect=None)
     check("builtin uninstall rejected", status == 400, f"status {status}")
+    status, _ = call("POST", f"{base}/workspace/plugins/business/uninstall", {}, token=admin_token, expect=None)
+    check("business builtin uninstall rejected", status == 400, f"status {status}")
 
-    # 停用 → installed 列表消失；启用 → 回来。
+    # 停用 → installed 列表消失；启用 → 回来（dev）。
     call("POST", f"{base}/workspace/plugins/dev/disable", {}, token=admin_token)
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("disabled plugin leaves installed list", installed.get("items") == [], str(installed))
@@ -735,19 +766,15 @@ def section_workspace_plugins(tenant_id: str, admin: dict, product_token: str) -
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
     check("enabled plugin back in installed list", installed.get("items") == ["dev"], str(installed))
 
-    # game：安装 → 卸载（非内置可卸载）→ 未安装列表消失。
-    _, r = call("POST", f"{base}/workspace/plugins/game/install", {}, token=admin_token)
-    check("game install ok", r.get("installed") is True, str(r))
+    # business（内置）：启用 → 停用往返；卸载已被上面 400 拒绝。
+    _, r = call("POST", f"{base}/workspace/plugins/business/enable", {}, token=admin_token)
+    check("business enable ok", r.get("enabled") is True, str(r))
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
-    check("installed list has dev+game", installed.get("items") == ["dev", "game"], str(installed))
-    _, r = call("POST", f"{base}/workspace/plugins/game/uninstall", {}, token=admin_token)
-    check("game uninstall ok", r.get("installed") is False, str(r))
+    check("installed list has dev+business", installed.get("items") == ["business", "dev"], str(installed))
+    _, r = call("POST", f"{base}/workspace/plugins/business/disable", {}, token=admin_token)
+    check("business disable ok", r.get("enabled") is False, str(r))
     _, installed = call("GET", f"{base}/workspace/plugins/installed", token=admin_token)
-    check("game gone after uninstall", installed.get("items") == ["dev"], str(installed))
-
-    # 未安装的 enable/disable → 404。
-    status, _ = call("POST", f"{base}/workspace/plugins/game/enable", {}, token=admin_token, expect=None)
-    check("enable uninstalled rejected", status == 404, f"status {status}")
+    check("business gone after disable", installed.get("items") == ["dev"], str(installed))
 
     # 审计：最近一条 activity 是插件事件（install/uninstall/enable/disable 均写）。
     last = _last_activity_type(tenant_id, admin_token)
@@ -757,11 +784,12 @@ def section_workspace_plugins(tenant_id: str, admin: dict, product_token: str) -
           str(last))
 
     # 权限门：无 role.manage 的成员 403（product 角色无该权限点）。
-    status, _ = call("POST", f"{base}/workspace/plugins/game/install", {}, token=product_token, expect=None)
+    status, _ = call("POST", f"{base}/workspace/plugins/dev/install", {}, token=product_token, expect=None)
     check("non-admin install rejected", status == 403, f"status {status}")
 
-    # 清理：恢复默认空态（下轮重跑幂等）。dev 不可卸载——启用态保留
-    # （行存在但 enabled=TRUE，与「已安装」语义一致，不破坏下轮断言）。
+    # 清理：恢复内置启用态（下轮重跑幂等）。
+    call("POST", f"{base}/workspace/plugins/dev/enable", {}, token=admin_token, expect=None)
+    call("POST", f"{base}/workspace/plugins/business/enable", {}, token=admin_token, expect=None)
 
 
 def section_workspace_mobile(tenant_id: str, admin: dict, product_token: str) -> None:

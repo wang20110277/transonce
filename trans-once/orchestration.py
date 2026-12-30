@@ -1303,8 +1303,9 @@ def _handle_runserver(
     project = workspace_project.detect_project_type(base)
     if project["form"] in ("flutter", "android", "ios"):
         return _handle_mobile_runserver(ctx, message, base, project)
-    # 游戏项目（godot/unity/unreal 或 HTML5 游戏目录）→ 游戏静态预览服务
-    # （game 工作台）：HTML5 游戏不需要 dev server，游戏目录即静态站点。
+    # 游戏项目（godot/unity/unreal 或 HTML5 游戏目录）→ 游戏静态预览服务。
+    # game 插件已从注册表退役（升级为 business），但 gamepreview 动作保留：
+    # 前端无 game 插件消费时宿主兜底 toast，不影响业务工作台。
     if project["workbench"] == "game" or _is_html5_game_dir(base):
         return _handle_game_runserver(ctx, message, base, project)
 

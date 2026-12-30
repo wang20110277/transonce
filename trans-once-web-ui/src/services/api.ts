@@ -405,6 +405,62 @@ export const api = {
      *  音频预览先经 assetBlob 转 blob URL 再赋 src）。 */
     assetUrl: (tid: string, path: string, root: string) =>
       `${BASE}/tenants/${tid}/workspace/game/asset?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`,
+    /** 业务工作台：任意文件原始字节带认证拉取 → blob URL（图片/PDF/音视频
+     *  预览与下载；/workspace/file 是 UTF-8 文本语义，二进制会损坏）。 */
+    rawBlob: async (tid: string, path: string, root?: string): Promise<string> => {
+      const token = getToken();
+      const url = `${BASE}/tenants/${tid}/workspace/raw?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`;
+      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) throw new Error(`文件拉取失败（${res.status}）`);
+      return URL.createObjectURL(await res.blob());
+    },
+    /** 业务工作台 raw 直连 URL（<img>/<object> 等无法带 Authorization 头的
+     *  场景先经 rawBlob 转 blob URL 再赋 src；download=1 触发浏览器下载）。 */
+    rawUrl: (tid: string, path: string, root?: string, download = false) =>
+      `${BASE}/tenants/${tid}/workspace/raw?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}${download ? "&download=1" : ""}`,
+    /** 业务工作台：二进制文件写入（multipart 上传；图片编辑回写/上传新文件）。 */
+    rawUpload: async (tid: string, path: string, file: Blob, root?: string): Promise<{ path: string; size: number }> => {
+      const form = new FormData();
+      form.append("path", path);
+      if (root) form.append("root", root);
+      form.append("file", file, path.split("/").pop() || "file");
+      const token = getToken();
+      const res = await fetch(`${BASE}/tenants/${tid}/workspace/raw`, {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(text || `上传失败（${res.status}）`);
+      }
+      return res.json();
+    },
+    /** 业务工作台文档：Word/Excel/PPT 结构化内容 / PDF 元信息（在线查看/编辑）。 */
+    docRead: (tid: string, path: string, root?: string) =>
+      get<import("../types").DocReadResponse & {version: string}>(
+        `${T(tid)}/workspace/doc/read?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ""}`),
+    /** 业务工作台文档：结构化编辑结果写回原文档（保留既有样式；原子写）。 */
+    docSave: (tid: string, path: string, payload: unknown, root?: string) =>
+      post<{ ok: true; path: string; size: number }>(`${T(tid)}/workspace/doc/save`, { path, payload, root }),
+    /** 业务工作台 PDF：单页渲染 PNG 带认证拉取 → blob URL（1 基页码）。 */
+    pdfPageBlob: async (tid: string, path: string, page: number, width: number, root?: string): Promise<string> => {
+      const token = getToken();
+      const url = `${BASE}/tenants/${tid}/workspace/doc/pdf-page?path=${encodeURIComponent(path)}&page=${page}&width=${width}${root ? `&root=${encodeURIComponent(root)}` : ""}`;
+      const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        let msg = `PDF 页渲染失败（${res.status}）`;
+        try {
+          const parsed = JSON.parse(text);
+          if (typeof parsed?.detail === "string") msg = parsed.detail;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(msg);
+      }
+      return URL.createObjectURL(await res.blob());
+    },
     // 移动工作台：项目类型识别（Studio 形态自动切换）+ 设备发现。
     projectType: (tid: string, root?: string) =>
       get<ProjectTypeInfo>(`${T(tid)}/workspace/project-type${root ? `?root=${encodeURIComponent(root)}` : ""}`),
