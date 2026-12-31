@@ -7,16 +7,25 @@
 // 顺序即展示顺序（切换器/插件管理）：business 在 dev 前（主入口）。
 import { DevWorkbench } from "../plugins/dev/DevWorkbench";
 import { BusinessWorkbench } from "../plugins/business/BusinessWorkbench";
+import { lazy, Suspense } from "react";
+import { Box } from "lucide-react";
 import type { WorkbenchPlugin } from "./types";
+
+const Studio = lazy(() => import("../plugins/design/Studio"));
 
 export const WORKBENCH_PLUGINS: WorkbenchPlugin[] = [
   BusinessWorkbench,
   DevWorkbench,
-  // 后续工作台按同一契约接入（空壳占位即可出现在插件管理并可安装）：
-  // VideoWorkbench,
+  {
+    id: "design", builtin: true, label: "设计工作台", icon: Box,
+    description: "三维建模、材质灯光、转台动画和视频导出",
+    component: ({ ctx }) => <Suspense fallback="正在加载三维编辑器…">
+      <Studio key={JSON.stringify([ctx.tid, ctx.workdir])} ctx={ctx} />
+    </Suspense>,
+  },
 ];
 
-export const BUILTIN_PLUGIN_IDS = ["business", "dev"];
+export const BUILTIN_PLUGIN_IDS = WORKBENCH_PLUGINS.filter(p => p.builtin).map(p => p.id);
 
 export function pluginById(id: string): WorkbenchPlugin | undefined {
   return WORKBENCH_PLUGINS.find((p) => p.id === id);

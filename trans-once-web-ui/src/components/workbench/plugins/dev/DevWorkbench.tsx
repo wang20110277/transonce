@@ -1,4 +1,4 @@
-// 开发工作台插件——原 LocalWorkbench 右栏 Studio 区整体迁入（零行为变化）。
+// 研发工作台插件——原 LocalWorkbench 右栏 Studio 区整体迁入（零行为变化）。
 // 自包含：页签条（预览/编辑/差异/终端/SSH）、侧面板活动条（文件/Git/SSH）、
 // 6 个 keep-alive 页签区、形态切换器（Web/Android/iOS）。
 // 聊天动作经 handleChatAction 消费（chatActions.ts）；文件树刷新信号
@@ -254,8 +254,8 @@ const devActionBridge: { target: DevActionTarget | null } = { target: null };
 
 export const DevWorkbench: WorkbenchPlugin = {
   id: "dev",
-  label: "开发工作台",
-  description: "预览、编辑、差异、终端与 SSH——Web/移动项目的开发工作台（内置）。",
+  label: "研发工作台",
+  description: "预览、编辑、差异、终端与 SSH——Web/移动项目的研发工作台（内置）。",
   icon: Eye,
   builtin: true,
   component: DevWorkbenchComponent,

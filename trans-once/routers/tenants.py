@@ -169,12 +169,11 @@ def create_tenant(body: dict = Body(...), user: dict = Depends(get_current_user)
         (tenant["id"], user["id"], admin_role["id"]),
     )
     _ensure_agent_for(tenant, user, admin_role)
-    # 内置工作台插件预装（business/dev 均内置默认启用；与 0018 迁移对存量
-    # 租户的补装语义一致）。
+    # 内置工作台默认启用，与存量租户迁移保持一致。
     db.execute(
         """INSERT INTO workbench_plugins (tenant_id, plugin_id, enabled)
-           VALUES (%s, 'business', TRUE), (%s, 'dev', TRUE)""",
-        (tenant["id"], tenant["id"]),
+           VALUES (%s, 'business', TRUE), (%s, 'dev', TRUE), (%s, 'design', TRUE)""",
+        (tenant["id"], tenant["id"], tenant["id"]),
     )
     log_activity(
         _ctx_for(tenant, user, admin_role, True), "tenant.created",

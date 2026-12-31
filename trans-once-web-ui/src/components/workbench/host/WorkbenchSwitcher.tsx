@@ -33,7 +33,7 @@ export function WorkbenchSwitcher({
     );
   }
   return (
-    <div className="flex items-center rounded-lg border p-0.5 text-xs min-w-0">
+    <div className="flex items-center rounded-lg border p-0.5 text-xs min-w-0 overflow-x-auto [scrollbar-width:none]">
       {plugins.map((p) => (
         <button
           key={p.id}

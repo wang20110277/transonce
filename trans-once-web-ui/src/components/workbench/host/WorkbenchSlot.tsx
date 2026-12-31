@@ -11,7 +11,7 @@
 //   → 「安装 X 工作台」提示；已安装未激活 → 「切换到 X」提示（不自动切）。
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Blocks, Loader2, PanelLeftClose, PanelLeftOpen, Puzzle, ShieldAlert,
+  Blocks, Loader2, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Puzzle, ShieldAlert,
 } from "lucide-react";
 import { api } from "../../../services/api";
 import { can } from "../../../lib/session";
@@ -30,6 +30,8 @@ export function WorkbenchSlot({
   tid,
   workdir,
   refreshKey,
+  fullscreen,
+  onFullscreenChange,
   collapsed,
   onToggleCollapsed,
   onEvent,
@@ -38,6 +40,8 @@ export function WorkbenchSlot({
   tid: string;
   workdir: string | null;
   refreshKey: number;
+  fullscreen: boolean;
+  onFullscreenChange: (value: boolean) => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   /** 插件 → 宿主事件（宿主据 kind 分发：toast/publish/pickWorkdir/askAgent/refresh）。 */
@@ -71,7 +75,19 @@ export function WorkbenchSlot({
   const isEmpty = installedIds !== null && installedPlugins.length === 0;
   useEffect(() => {
     onEmptyChange?.(isEmpty);
-  }, [isEmpty, onEmptyChange]);
+    if (isEmpty) onFullscreenChange(false);
+  }, [isEmpty, onEmptyChange, onFullscreenChange]);
+
+  useEffect(() => {
+    if (!fullscreen || managerOpen) return;
+    const restore = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || document.fullscreenElement) return;
+      if (document.querySelector('[role="dialog"], dialog[open], [aria-modal="true"]')) return;
+      onFullscreenChange(false);
+    };
+    window.addEventListener("keydown", restore);
+    return () => window.removeEventListener("keydown", restore);
+  }, [fullscreen, managerOpen, onFullscreenChange]);
 
   // 激活插件 = localStorage 记忆 ∩ 已安装列表（卸载/停用后回落到第一个）。
   const effectiveActiveId = useMemo(() => {
@@ -198,9 +214,19 @@ export function WorkbenchSlot({
         <Button variant="ghost" size="icon" className="h-7 w-7" title="插件管理（安装/卸载/启停工作台）" onClick={() => setManagerOpen(true)}>
           <Puzzle className="w-3.5 h-3.5" />
         </Button>
-        <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠工作台（对话区占满窗口）" onClick={onToggleCollapsed}>
-          <PanelLeftCloseIcon />
-        </Button>
+        {effectiveActiveId && (
+          <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0"
+            title={fullscreen ? "恢复布局（Esc）" : "全屏展示"}
+            aria-label={fullscreen ? "恢复布局" : "全屏展示"}
+            onClick={() => onFullscreenChange(!fullscreen)}>
+            {fullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </Button>
+        )}
+        {!fullscreen && (
+          <Button variant="ghost" size="icon" className="h-7 w-7" title="折叠工作台（对话区占满窗口）" onClick={onToggleCollapsed}>
+            <PanelLeftCloseIcon />
+          </Button>
+        )}
       </div>
 
       {/* 插件主体：空态 / keep-alive 挂载区 */}

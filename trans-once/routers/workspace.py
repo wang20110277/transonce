@@ -1725,10 +1725,10 @@ async def ssh_session_close(
 # game 已升级为 business（业务工作台，0017 迁移改存量安装行）；game 端点
 # 保留但不再进白名单——存量租户安装态自动迁移，前端渲染业务工作台。
 # 展示顺序（插件管理列表/切换器）：business 在 dev 前（业务工作台是主入口）。
-WORKBENCH_PLUGIN_IDS = {"dev", "business", "video"}
-WORKBENCH_PLUGIN_ORDER = ["business", "dev", "video"]
+WORKBENCH_PLUGIN_ORDER = ["business", "dev", "design", "video"]
+WORKBENCH_PLUGIN_IDS = set(WORKBENCH_PLUGIN_ORDER)
 # 内置插件：安装后不可卸载（API 400），只能停用——防止误删基础工作台。
-WORKBENCH_BUILTIN_PLUGIN_IDS = {"dev", "business"}
+WORKBENCH_BUILTIN_PLUGIN_IDS = {"dev", "business", "design"}
 
 
 def _plugin_row(tenant_id: str, plugin_id: str) -> dict | None:

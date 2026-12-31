@@ -78,6 +78,8 @@ export function LocalWorkbench({
   };
   // 插件区空态（无已装插件）：中栏对话占主宽度，插件区自动收窄（设计 §5）。
   const [pluginEmpty, setPluginEmpty] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const expanded = fullscreen && !pluginCollapsed && !pluginEmpty && !!tid;
   // 工作目录选择器：current 为正在浏览/选定的目录（相对工作区根）。
   const [dirPicker, setDirPicker] = useState<{ open: boolean; current: string }>({ open: false, current: "" });
 
@@ -155,6 +157,7 @@ export function LocalWorkbench({
       case "askAgent":
         // 插件 → 宿主 → ChatPanel 预填（store.askAgent 事件机制）；
         // 发送永远由用户确认——插件永不静默驱动 Agent。
+        setFullscreen(false);
         askAgent(event.prompt);
         break;
       case "openPluginManager":
@@ -201,6 +204,7 @@ export function LocalWorkbench({
   return (
     <>
     <div className="fixed inset-0 z-40 hidden lg:flex bg-background text-foreground">
+      <div className={expanded ? "hidden" : "contents"}>
       {/* 左栏：菜单 + 对话历史（永久层，可折叠——收起后对话区与工作台占满窗口） */}
       {!sidebarCollapsed && (
       <aside className="w-[264px] bg-card border-r flex flex-col shrink-0">
@@ -412,6 +416,7 @@ export function LocalWorkbench({
       </section>
       )}
 
+      </div>
       {/* 右栏：插件槽位（唯一可变层；可向右折叠：折叠时整栏收成窄图标条，
           宽度让给中栏；折叠不卸载——keep-alive 语义） */}
       {tid && (
@@ -419,6 +424,8 @@ export function LocalWorkbench({
           tid={tid}
           workdir={workdir || null}
           refreshKey={refreshKey}
+          fullscreen={expanded}
+          onFullscreenChange={setFullscreen}
           collapsed={pluginCollapsed}
           onToggleCollapsed={togglePluginCollapsed}
           onEvent={handlePluginEvent}
